@@ -11,9 +11,9 @@
   },
   "bb": {
     "name": "Project Router",
-    "description": "Pick the new thread's project from the prompt with a configurable decision model (TypeSafe System One). Toggle it in the New thread composer; confident picks set the project picker, low-confidence picks are shown for you to apply. Validate from a shell with `bb project-router route \"<prompt>\"`.",
+    "description": "Pick the new thread's project from the prompt with a configurable decision model (TypeSafe System One). Turn it on with the folder-search icon in the New thread composer; confident picks set the project picker, low-confidence picks are shown for you to apply. Validate from a shell with `bb project-router route \"<prompt>\"`.",
     "branding": {
-      "icon": "Sparkles"
+      "icon": "FolderSearch"
     },
     "server": "./server.ts",
     "app": "./app.tsx"

@@ -116,7 +116,7 @@ function RouterToggle() {
               });
             }}
           >
-            <Icon name="Sparkles" className="size-4" />
+            <Icon name="FolderSearch" className="size-4" />
           </Button>
         </TooltipTrigger>
         <TooltipContent side="top">{label}</TooltipContent>
