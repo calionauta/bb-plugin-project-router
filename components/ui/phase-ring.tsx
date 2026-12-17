@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils";
 
 export type PhaseKind = "waiting" | "requesting";
 
-/** Ring around a composer toggle: drains over the debounce wait, then spins while the request is in flight. */
+/** Ring around a composer toggle: fills over the debounce wait, then spins while the request is in flight. */
 export function PhaseRing({
   kind,
   startedAt,
@@ -22,8 +22,8 @@ export function PhaseRing({
     if (circle === null) return;
     let raf = 0;
     const tick = () => {
-      const progress = Math.min(1, Math.max(0, (performance.now() - startedAt) / Math.max(1, durationMs)));
-      circle.style.strokeDashoffset = String(progress * 100);
+      const progress = Math.min(1, Math.max(0, (Date.now() - startedAt) / Math.max(1, durationMs)));
+      circle.style.strokeDashoffset = String(100 - progress * 100);
       if (progress < 1) raf = requestAnimationFrame(tick);
     };
     tick();
@@ -54,7 +54,7 @@ export function PhaseRing({
           strokeLinecap="round"
           pathLength={100}
           strokeDasharray={100}
-          strokeDashoffset={0}
+          strokeDashoffset={100}
           transform="rotate(-90 16 16)"
         />
       )}
