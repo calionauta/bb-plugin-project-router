@@ -181,28 +181,28 @@ function BannerCard({
     <div
       aria-live="polite"
       className={cn(
-        "mb-2 flex items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-sm shadow-sm",
+        "mb-2 rounded-xl border bg-card px-3 py-2.5 text-sm shadow-sm",
         tone === "error" ? "border-destructive/40" : "border-border/80",
       )}
     >
-      <div
-        className={cn(
-          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full",
-          tone === "success" && "bg-primary/10 text-primary",
-          tone === "warning" && "bg-muted text-muted-foreground",
-          tone === "error" && "bg-destructive/10 text-destructive",
-          tone === "neutral" && "bg-muted text-muted-foreground",
-        )}
-      >
-        {icon}
-      </div>
-      <div className="min-w-0 flex-1 space-y-1.5">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 leading-5">
+      <div className="flex items-center gap-3">
+        <div
+          className={cn(
+            "flex size-7 shrink-0 items-center justify-center rounded-full",
+            tone === "success" && "bg-primary/10 text-primary",
+            tone === "warning" && "bg-muted text-muted-foreground",
+            tone === "error" && "bg-destructive/10 text-destructive",
+            tone === "neutral" && "bg-muted text-muted-foreground",
+          )}
+        >
+          {icon}
+        </div>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 leading-5">
           <span className="font-medium text-foreground">{title}</span>
           {subtitle === undefined ? null : <span className="text-xs text-muted-foreground">{subtitle}</span>}
         </div>
-        {children}
       </div>
+      {children === undefined || children === null ? null : <div className="mt-2 pl-10">{children}</div>}
     </div>
   );
 }
