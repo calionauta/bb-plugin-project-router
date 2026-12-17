@@ -200,16 +200,18 @@ async function selectProject(
   composer: ReturnType<typeof useComposer>,
   projectId: string,
   waitMs = 0,
+  isCancelled: () => boolean = () => false,
 ): Promise<boolean> {
   const deadline = Date.now() + waitMs;
   for (;;) {
+    if (isCancelled()) return false;
     try {
       const settled = await composer.setSelection({ projectId });
-      if (settled.projectId === projectId) return true;
+      if (settled.projectId === projectId) return !isCancelled();
     } catch {
       // The composer can remount while a new project appears; retry below when asked.
     }
-    if (Date.now() >= deadline) return false;
+    if (isCancelled() || Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
@@ -616,9 +618,13 @@ function RouterBanner() {
           const decision = outcome.decision as Decision;
           if (decision.kind === "project" && decision.confident) {
             const alreadySelected = (composer.selection?.projectId ?? null) === decision.projectId;
+            const cancelled = () => {
+              const latest = entryOf(key);
+              return latest.seq !== seq || !latest.enabled || latest.pendingText !== value;
+            };
             // Switching the project remounts plugin surfaces; module state keeps the outcome.
-            const selected = alreadySelected || (await selectProject(composer, decision.projectId, 2000));
-            if (entryOf(key).seq !== seq) return;
+            const selected = alreadySelected || (await selectProject(composer, decision.projectId, 2000, cancelled));
+            if (cancelled()) return;
             patch(key, {
               outcome: { status: "ok", decision },
               applied: selected,
@@ -733,7 +739,14 @@ function RouterBanner() {
 
   const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
     const next: Decision = { ...decision, kind: "project", localRepo: null, projectId, projectName };
-    void selectProject(composer, projectId, 3000).then((selected) => {
+    const seq = entryOf(key).seq;
+    const settled = entryOf(key).settledText;
+    const cancelled = () => {
+      const latest = entryOf(key);
+      return latest.seq !== seq || !latest.enabled || latest.pendingText !== null || latest.settledText !== settled;
+    };
+    void selectProject(composer, projectId, 3000, cancelled).then((selected) => {
+      if (cancelled()) return;
       patch(key, {
         applied: selected,
         automatic: false,
@@ -746,8 +759,14 @@ function RouterBanner() {
   const clearProject = () => {
     const personal = loadedConfig?.personalProjectId ?? null;
     if (personal === null) return;
-    void selectProject(composer, personal, 2000).then((cleared) => {
-      if (cleared) patch(key, { applied: false, automatic: false, dismissed: true });
+    const seq = entryOf(key).seq;
+    const settled = entryOf(key).settledText;
+    const cancelled = () => {
+      const latest = entryOf(key);
+      return latest.seq !== seq || !latest.enabled || latest.pendingText !== null || latest.settledText !== settled;
+    };
+    void selectProject(composer, personal, 2000, cancelled).then((cleared) => {
+      if (cleared && !cancelled()) patch(key, { applied: false, automatic: false, dismissed: true });
     });
   };
 
@@ -798,9 +817,12 @@ function RouterBanner() {
           projectName: result.projectName,
           localRepo: null,
         };
-        void selectProject(composer, result.projectId, 8000).then((selected) => {
+        const cancelled = () => {
           const latest = entryOf(key);
-          if (latest.confirmRepo === null || latest.confirmRepo.repo.path !== pending.repo.path) return;
+          return latest.confirmRepo === null || latest.confirmRepo.repo.path !== pending.repo.path;
+        };
+        void selectProject(composer, result.projectId, 8000, cancelled).then((selected) => {
+          if (cancelled()) return;
           patch(key, {
             confirmRepo: null,
             applied: selected,

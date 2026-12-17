@@ -211,6 +211,14 @@ test("a pick below the threshold comes back not confident", async (t) => {
   assert.equal(outcome.decision.probabilities[0].probability, 0.44);
 });
 
+test("a pick exactly at the threshold is confident", async (t) => {
+  const env = await setup({ respond: () => systemOne("gogogo", 0.8, { gogogo: 0.8, "server-admin": 0.1 }) });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.confident, true);
+});
+
 test("excluding Personal drops it from the criteria", async (t) => {
   const env = await setup({ settings: { includePersonal: false } });
   t.after(() => env.cleanup());
