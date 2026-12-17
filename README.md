@@ -26,16 +26,18 @@ Then open Settings → Project Router and set the decision endpoint, model and A
 | `autoPick` | `false` | The composer's toggle starts on, so routing runs without clicking the folder-search icon. |
 | `holdSend` | `true` | While the draft's project is being decided (~1 s), Enter and the send button wait and the send button dims. |
 | `includePersonal` | `true` | Offer “Personal” (Don't work in a project) as a choice. |
+| `suggestLocalRepos` | `false` | Also consider recent git repos on this machine that aren't BB projects yet. Their name, remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click. |
 | `projectInstructions` | `""` | Extra sentences appended to the routing instructions. |
 
 `bb plugin config project-router set <key> <value>` changes the same settings from a shell.
 
-The plugin settings page also has a **Connection** section: Connected / Failing / Not set up / Not tested yet, the age of the last answer or failed attempt, the endpoint, model, whether a key is set, the threshold and the auto-pick and hold-send switches, plus a **Test decision model** button that probes the endpoint and reports latency or a typed error (`setup`, `auth`, `quota`, `timeout`, `network`, `endpoint`, `server`, `response`, `unknown`).
+The plugin settings page also has a **Connection** section: Connected / Failing / Not set up / Not tested yet, the age of the last answer or failed attempt, the endpoint, model, whether a key is set, the threshold, the auto-pick, hold-send and local-repo switches, plus a **Test decision model** button that probes the endpoint and reports latency or a typed error (`setup`, `auth`, `quota`, `timeout`, `network`, `endpoint`, `server`, `response`, `unknown`).
 
 ## Use
 
 - **Toggle**: the folder-search icon in the New thread composer's action row. Its tooltip says whether routing is on or off; it is disabled with an explanation when the decision model is not set up. With `autoPick` on, it starts on.
 - **As you type**: the card above the composer says *Matching your prompt to a project…*, then either *Project set to <project>* (with confidence and latency), *Looks like <project>* + **Use <project>** when you already picked a project (never overwritten), or *Not sure which project* with the top two options as **Use …** buttons and percentage badges.
+- **Repos not in BB yet** (with `suggestLocalRepos` on): when a prompt matches a recent git repo on the thread's machine that isn't a project, the card shows it with a **GitHub** badge (when the remote is GitHub) and **Not in bb yet**. A candidate repo is never applied automatically: clicking **Add <repo> as a project…** opens an inline name field and **Create project & use**, which creates the project for that folder and sets the picker. At most two local candidates appear in the *Not sure* card.
 - **Failures**: the card explains what broke in plain words (e.g. *The decision endpoint rejected the API key*) with a hint, the technical message, **Retry** and, when it helps, **Open settings**.
 - **Not set up**: a setup card links straight to the plugin settings page.
 
@@ -48,7 +50,9 @@ Each project becomes one choice criterion built from cached project signals (reb
 - the titles of its 5 most recently updated threads;
 - `Personal` is described as "no project fits the prompt" when `includePersonal` is on.
 
-Each decision sends your prompt and these project summaries to the endpoint you configured. `bb project-router catalog` prints exactly what the model is given, so you can tune the signal.
+When `suggestLocalRepos` is on, recent git repos discovered on the thread's machine that are not projects are added as choices too: repo name, git remote and the first ~260 characters of its `README.md`. The absolute file path is never sent to the model; it only appears locally in the confirm card. Discovery and READMEs are cached per host for 10 minutes, and a failed scan just leaves normal project routing working.
+
+Each decision sends your prompt and these summaries to the endpoint you configured. `bb project-router catalog` prints exactly what the model is given, so you can tune the signal.
 
 ## Validate
 

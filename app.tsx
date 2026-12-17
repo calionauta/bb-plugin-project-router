@@ -12,20 +12,43 @@ type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
 type ErrorKind = "setup" | "auth" | "quota" | "timeout" | "network" | "endpoint" | "server" | "response" | "unknown";
 type RouteError = { kind: ErrorKind; message: string };
+type LocalRepo = {
+  hostId: string;
+  path: string;
+  name: string;
+  originUrl: string | null;
+  lastActivityAt: string;
+};
+type DecisionKind = "project" | "local_repo";
 type Decision = {
+  kind: DecisionKind;
   projectId: string;
   projectName: string;
+  localRepo: LocalRepo | null;
   confidence: number;
   confident: boolean;
   threshold: number;
-  probabilities: { projectId: string; name: string; probability: number }[];
+  probabilities: {
+    projectId: string;
+    name: string;
+    probability: number;
+    kind: DecisionKind;
+    localRepo: LocalRepo | null;
+  }[];
   model: string;
   latencyMs: number;
+};
+type ConfirmRepo = {
+  repo: LocalRepo;
+  name: string;
+  busy: boolean;
+  error: string | null;
 };
 type Outcome = { status: "ok"; decision: Decision } | { status: "error"; error: RouteError };
 type PluginConfig = {
   autoPick: boolean;
   holdSend: boolean;
+  suggestLocalRepos: boolean;
   threshold: number;
   personalProjectId: string | null;
   configured: boolean;
@@ -45,6 +68,7 @@ type Entry = {
   lastAuto: string | null;
   initialProject: string | null;
   seq: number;
+  confirmRepo: ConfirmRepo | null;
 };
 
 const EMPTY: Entry = {
@@ -57,6 +81,7 @@ const EMPTY: Entry = {
   lastAuto: null,
   initialProject: null,
   seq: 0,
+  confirmRepo: null,
 };
 
 const entries = new Map<string, Entry>();
@@ -159,6 +184,18 @@ function ageLabel(at: number | null): string {
   return new Date(at).toLocaleDateString();
 }
 
+function isGitHubUrl(url: string | null | undefined): boolean {
+  return url != null && /(^|[@/.-])github\.com[:/]/i.test(url);
+}
+
+function composerHostId(composer: ReturnType<typeof useComposer>): string | null {
+  const env = composer.selection?.environment;
+  if (env === undefined) return null;
+  if (env.type === "host" && typeof env.hostId === "string" && env.hostId !== "") return env.hostId;
+  if (env.type === "provider" && env.machine?.type === "existing" && env.machine.hostId !== "") return env.machine.hostId;
+  return null;
+}
+
 const SUBMIT_SELECTOR = 'button[type="submit"][data-promptbox-submit-action]';
 const EDITOR_SELECTOR = "[data-promptbox-editor-content]";
 const TYPEAHEAD_SELECTOR = "[data-promptbox-typeahead-menu]";
@@ -248,6 +285,7 @@ function RouterToggle() {
                         settledText: null,
                         outcome: null,
                         applied: false,
+                        confirmRepo: null,
                       },
                 );
               }}
@@ -262,17 +300,60 @@ function RouterToggle() {
   );
 }
 
+function RepoBadges({ repo }: { repo: LocalRepo }) {
+  return (
+    <>
+      {isGitHubUrl(repo.originUrl) ? (
+        <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px] font-medium">
+          <Icon name="GitBranch" className="size-3" />
+          GitHub
+        </Badge>
+      ) : (
+        <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px] font-medium">
+          <Icon name="GitBranch" className="size-3" />
+          Local repo
+        </Badge>
+      )}
+      <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+        Not in bb yet
+      </Badge>
+    </>
+  );
+}
+
 function DecisionCard({
   decision,
   applied,
   onUse,
+  onChooseRepo,
 }: {
   decision: Decision;
   applied: boolean;
   onUse: (decision: Decision, projectId: string, projectName: string) => void;
+  onChooseRepo: (repo: LocalRepo) => void;
 }) {
   const detail = `${percent(decision.confidence)} confidence · ${decision.latencyMs} ms`;
-  if (decision.confident && applied) {
+  if (decision.kind === "local_repo" && decision.localRepo !== null) {
+    if (decision.confident) {
+      const repo = decision.localRepo;
+      return (
+        <BannerCard
+          tone="neutral"
+          icon={<Icon name="GitBranch" className="size-4" />}
+          title={`Looks like ${decision.projectName}`}
+          subtitle={`${detail} · not a bb project yet`}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <RepoBadges repo={repo} />
+            <Button type="button" size="sm" className="h-7 px-2.5 text-xs" onClick={() => onChooseRepo(repo)}>
+              Add {repo.name} as a project…
+            </Button>
+          </div>
+        </BannerCard>
+      );
+    }
+  }
+  if (decision.kind === "project" && decision.confident && applied) {
     return (
       <BannerCard
         tone="success"
@@ -282,7 +363,7 @@ function DecisionCard({
       />
     );
   }
-  if (decision.confident) {
+  if (decision.kind === "project" && decision.confident) {
     return (
       <BannerCard
         tone="neutral"
@@ -296,7 +377,9 @@ function DecisionCard({
       </BannerCard>
     );
   }
-  const top = decision.probabilities.filter((entry) => entry.probability > 0).slice(0, 2);
+  const ranked = decision.probabilities.filter((entry) => entry.probability > 0);
+  const projects = ranked.filter((entry) => entry.kind === "project").slice(0, 2);
+  const repos = ranked.filter((entry) => entry.kind === "local_repo" && entry.localRepo !== null).slice(0, 2);
   return (
     <BannerCard
       tone="warning"
@@ -304,22 +387,119 @@ function DecisionCard({
       title="Not sure which project"
       subtitle={`${percent(decision.confidence)} is below your ${percent(decision.threshold)} threshold`}
     >
-      <div className="flex flex-wrap items-center gap-1.5">
-        {top.map((option, index) => (
+      <div className="space-y-1.5">
+        {projects.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {projects.map((option, index) => (
+              <Button
+                key={option.projectId}
+                type="button"
+                size="sm"
+                variant={index === 0 ? "outline" : "ghost"}
+                className="h-7 max-w-[260px] gap-1.5 px-2.5 text-xs"
+                onClick={() => onUse(decision, option.projectId, option.name)}
+              >
+                <span className="truncate">Use {option.name}</span>
+                <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                  {percent(option.probability)}
+                </Badge>
+              </Button>
+            ))}
+          </div>
+        ) : null}
+        {repos.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {repos.map((option) =>
+              option.localRepo === null ? null : (
+                <Button
+                  key={option.localRepo.path}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 max-w-[320px] gap-1.5 px-2.5 text-xs"
+                  onClick={() => onChooseRepo(option.localRepo as LocalRepo)}
+                >
+                  <Icon name="GitBranch" className="size-3.5" />
+                  <span className="truncate">{option.name}</span>
+                  {isGitHubUrl(option.localRepo.originUrl) ? (
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                      GitHub
+                    </Badge>
+                  ) : null}
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
+                    Not in bb yet
+                  </Badge>
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+                    {percent(option.probability)}
+                  </Badge>
+                </Button>
+              ),
+            )}
+          </div>
+        ) : null}
+      </div>
+    </BannerCard>
+  );
+}
+
+function ConfirmRepoCard({
+  pending,
+  onName,
+  onCancel,
+  onConfirm,
+}: {
+  pending: ConfirmRepo;
+  onName: (name: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <BannerCard
+      tone="neutral"
+      icon={<Icon name="GitBranch" className="size-4" />}
+      title={`Add ${pending.repo.name} as a project?`}
+      subtitle="Not in bb yet — creates a project for this folder"
+    >
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {isGitHubUrl(pending.repo.originUrl) ? (
+            <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px] font-medium">
+              <Icon name="GitBranch" className="size-3" />
+              GitHub
+            </Badge>
+          ) : null}
+          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={pending.repo.path}>
+            {pending.repo.path}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            aria-label="Project name"
+            value={pending.name}
+            disabled={pending.busy}
+            onChange={(event) => onName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                onConfirm();
+              }
+            }}
+            className="h-7 w-48 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          />
           <Button
-            key={option.projectId}
             type="button"
             size="sm"
-            variant={index === 0 ? "outline" : "ghost"}
-            className="h-7 max-w-[260px] gap-1.5 px-2.5 text-xs"
-            onClick={() => onUse(decision, option.projectId, option.name)}
+            className="h-7 px-2.5 text-xs"
+            disabled={pending.busy || pending.name.trim() === ""}
+            onClick={onConfirm}
           >
-            <span className="truncate">Use {option.name}</span>
-            <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-              {percent(option.probability)}
-            </Badge>
+            {pending.busy ? "Creating…" : "Create project & use"}
           </Button>
-        ))}
+          <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={pending.busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
+        {pending.error === null ? null : <p className="text-xs text-destructive">{pending.error}</p>}
       </div>
     </BannerCard>
   );
@@ -368,9 +548,15 @@ function RouterBanner() {
     (value: string) => {
       const current = entryOf(key);
       const seq = current.seq + 1;
-      patch(key, { seq, pendingText: value, settledText: null, outcome: null, applied: false });
+      patch(key, { seq, pendingText: value, settledText: null, outcome: null, applied: false, confirmRepo: null });
+      const hostId = composerHostId(composer);
+      const projectId = composer.selection?.projectId ?? null;
       // The RPC caps prompt text at 4000 characters; keep the full draft text as the settled key.
-      void rpc.call("route", { text: value.slice(0, 4000) }).then(
+      void rpc.call("route", {
+        text: value.slice(0, 4000),
+        ...(hostId !== null ? { hostId } : {}),
+        ...(projectId !== null ? { projectId } : {}),
+      }).then(
         async (outcome) => {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
@@ -386,7 +572,11 @@ function RouterBanner() {
           const ownsPicker = latest.lastAuto !== null && selection === latest.lastAuto;
           const startsUnassigned = personal !== null && latest.initialProject === personal && selection === personal;
           const alreadySelected = selection === decision.projectId;
-          if (decision.confident && (alreadySelected || (decisionChanged && (selection === null || ownsPicker || startsUnassigned)))) {
+          if (
+            decision.kind === "project" &&
+            decision.confident &&
+            (alreadySelected || (decisionChanged && (selection === null || ownsPicker || startsUnassigned)))
+          ) {
             entries.set(key, { ...latest, lastAuto: decision.projectId });
             if (!alreadySelected) {
               try {
@@ -425,7 +615,7 @@ function RouterBanner() {
     if (text === "") {
       const current = entryOf(key);
       if (current.pendingText !== null || current.settledText !== null || current.outcome !== null) {
-        patch(key, { pendingText: null, settledText: null, outcome: null, applied: false });
+        patch(key, { pendingText: null, settledText: null, outcome: null, applied: false, confirmRepo: null });
       }
       return;
     }
@@ -495,13 +685,98 @@ function RouterBanner() {
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
   const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
-    patch(key, { applied: true, lastAuto: projectId, outcome: { status: "ok", decision: { ...decision, projectId, projectName, confident: true } } });
+    patch(key, {
+      applied: true,
+      lastAuto: projectId,
+      outcome: {
+        status: "ok",
+        decision: { ...decision, kind: "project", localRepo: null, projectId, projectName, confident: true },
+      },
+    });
     void composer.setSelection({ projectId }).catch(() => patch(key, { applied: false }));
+  };
+
+  const chooseLocalRepo = (repo: LocalRepo) => {
+    patch(key, { confirmRepo: { repo, name: repo.name, busy: false, error: null } });
+  };
+
+  const confirmCreateProject = () => {
+    const pending = entryOf(key).confirmRepo;
+    if (pending === null || pending.busy) return;
+    const name = pending.name.trim();
+    if (name === "") return;
+    patch(key, { confirmRepo: { ...pending, busy: true, error: null } });
+    void rpc.call("createProject", { hostId: pending.repo.hostId, path: pending.repo.path, name }).then(
+      (result) => {
+        const after = entryOf(key);
+        if (after.confirmRepo === null || after.confirmRepo.repo.path !== pending.repo.path) return;
+        if (result.status === "error") {
+          patch(key, { confirmRepo: { ...pending, busy: false, error: result.error.message } });
+          return;
+        }
+        const current = after.outcome;
+        const base: Decision =
+          current !== null && current.status === "ok"
+            ? current.decision
+            : {
+                kind: "project",
+                projectId: result.projectId,
+                projectName: result.projectName,
+                localRepo: null,
+                confidence: 1,
+                confident: true,
+                threshold: config?.threshold ?? 0.8,
+                probabilities: [],
+                model: "",
+                latencyMs: 0,
+              };
+        patch(key, {
+          confirmRepo: null,
+          applied: true,
+          lastAuto: result.projectId,
+          outcome: {
+            status: "ok",
+            decision: {
+              ...base,
+              kind: "project",
+              projectId: result.projectId,
+              projectName: result.projectName,
+              localRepo: null,
+              confident: true,
+            },
+          },
+        });
+        void composer.setSelection({ projectId: result.projectId }).catch(() => patch(key, { applied: false }));
+      },
+      (cause: unknown) => {
+        const after = entryOf(key);
+        if (after.confirmRepo === null || after.confirmRepo.repo.path !== pending.repo.path) return;
+        patch(key, {
+          confirmRepo: {
+            ...pending,
+            busy: false,
+            error: cause instanceof Error ? cause.message : String(cause),
+          },
+        });
+      },
+    );
   };
 
   let content: React.ReactNode = null;
 
-  if (!configured) {
+  if (configured && entry.enabled && entry.confirmRepo !== null) {
+    content = (
+      <ConfirmRepoCard
+        pending={entry.confirmRepo}
+        onName={(name) => {
+          const current = entryOf(key).confirmRepo;
+          if (current !== null && !current.busy) patch(key, { confirmRepo: { ...current, name } });
+        }}
+        onCancel={() => patch(key, { confirmRepo: null })}
+        onConfirm={confirmCreateProject}
+      />
+    );
+  } else if (!configured) {
     if (config.autoPick || text !== "") {
       content = (
         <BannerCard
@@ -572,7 +847,14 @@ function RouterBanner() {
         </BannerCard>
       );
     } else {
-      content = <DecisionCard decision={outcome.decision} applied={entry.applied} onUse={applyDecision} />;
+      content = (
+        <DecisionCard
+          decision={outcome.decision}
+          applied={entry.applied}
+          onUse={applyDecision}
+          onChooseRepo={chooseLocalRepo}
+        />
+      );
     }
   }
 
@@ -694,6 +976,7 @@ function SettingsStatus() {
             ["API key", config.apiKeySet ? "set" : "not set"],
             ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
             ["Hold send while deciding", config.holdSend ? "on" : "off"],
+            ["Suggest local repos not in bb", config.suggestLocalRepos ? "on" : "off"],
             ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
           ].map(([label, value]) => (
             <div key={label} className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0">

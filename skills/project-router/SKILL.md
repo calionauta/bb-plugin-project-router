@@ -10,7 +10,7 @@ The `project-router` plugin fills the New thread composer's project picker from 
 ## Commands
 
 - `bb project-router route "<prompt>" [--json]` — dry-run the decision; changes nothing. Prints pick, confidence vs threshold, all probabilities and latency.
-- `bb project-router catalog [--json]` — the project options and descriptions the model sees (README summary, recent thread titles, paths, git remotes).
+- `bb project-router catalog [--json]` — the project options and descriptions the model sees (README summary, recent thread titles, paths, git remotes); with `suggestLocalRepos` on it also lists non-project local repos (no paths sent to the model).
 - `bb project-router check` — probe the configured endpoint, model and API key; prints latency or a typed error.
 
 ## Settings
@@ -19,6 +19,6 @@ The `project-router` plugin fills the New thread composer's project picker from 
 
 - `baseUrl` (`{baseUrl}/systemone` System One endpoint), `model`, `apiKey` (secret)
 - `threshold` (confidence that sets the picker automatically, default 0.8)
-- `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `projectInstructions`
+- `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `suggestLocalRepos` (also consider recent non-project git repos, default off), `projectInstructions`
 
 Settings → Project Router shows the same plus a **Decision model status** section with **Test decision model**.

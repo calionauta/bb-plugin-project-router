@@ -4,12 +4,13 @@ A card above the New thread composer names the project the prompt belongs to, sh
 
 - A confident pick sets the picker while you type; a project you chose yourself is never overwritten (the card offers **Use** for the suggested one).
 - When the model is unsure, it shows its two closest projects with percentages.
+- Optionally suggests recent local git repos that aren't BB projects yet (marked GitHub / Not in bb yet); adding one asks for a name and a click, never automatic.
 - While a pick is being decided, Enter and the send button wait for it.
 - When the model is unset or failing, the card says why and links to the settings.
 
 ## How it works
 
-The plugin describes each project to a TypeSafe System One decision model: name, README start, five recent thread titles, folder and git remote. Summaries are cached for ten minutes. The model returns a project and a confidence score; at or above the threshold the picker is set, below it the card offers the top picks.
+The plugin describes each project to a TypeSafe System One decision model: name, README start, five recent thread titles, folder and git remote. With local repo suggestions enabled it also describes recent non-project git repos by name, remote and README start (never their path). Summaries are cached for ten minutes. The model returns a project and a confidence score; at or above the threshold the picker is set, below it the card offers the top picks.
 
 ## Requirements
 
@@ -19,6 +20,6 @@ The plugin describes each project to a TypeSafe System One decision model: name,
 
 ## Settings and checks
 
-Settings → Project Router holds the endpoint, model, key, threshold, and switches for auto-run, hold-send and offering "Don't work in a project". It shows reachability and has a **Test decision model** button. `bb project-router catalog` prints what the model sees; `bb project-router route "<prompt>"` dry-runs a pick.
+Settings → Project Router holds the endpoint, model, key, threshold, and switches for auto-run, hold-send, local repo suggestions and offering "Don't work in a project". It shows reachability and has a **Test decision model** button. `bb project-router catalog` prints what the model sees; `bb project-router route "<prompt>"` dry-runs a pick.
 
 Source: https://github.com/calionauta/bb-plugin-project-router

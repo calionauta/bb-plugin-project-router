@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
-import { projectOptions, readmeSummary } from "../lib/decision.ts";
+import { dedupeOptionLabels, localRepoOptions, projectOptions, readmeSummary } from "../lib/decision.ts";
 
 const PROJECTS = [
   {
@@ -10,23 +10,41 @@ const PROJECTS = [
     name: "gogogo",
     kind: "plugin",
     gitRemoteUrl: "https://github.com/calionauta/gogogo.git",
-    sources: [{ path: "/repos/gogogo", isDefault: true }],
+    sources: [{ path: "/repos/gogogo", isDefault: true, hostId: "host_gogogo" }],
   },
   {
     id: "proj_admin",
     name: "server-admin",
     kind: "plugin",
     gitRemoteUrl: "https://github.com/calionauta/server-blueprint.git",
-    sources: [{ path: "/repos/server-blueprint", isDefault: true }],
+    sources: [{ path: "/repos/server-blueprint", isDefault: true, hostId: "host_admin" }],
   },
-  { id: "proj_personal", name: "Personal", kind: "personal", gitRemoteUrl: null, sources: [{ path: "/repos/personal", isDefault: true }] },
+  { id: "proj_personal", name: "Personal", kind: "personal", gitRemoteUrl: null, sources: [{ path: "/repos/personal", isDefault: true, hostId: "host_gogogo" }] },
 ];
 
 const READMES = {
   "/repos/gogogo/README.md":
     "# gogogo\n\n[![Build](badge.svg)](https://ci)\n\n**An agent-native product foundation in Go.** [docs](https://docs.gogogo.dev)\n\n```sh\nsecret code sample\n```\n",
   "/repos/server-blueprint/README.md": "Server blueprint: the host's agents, services and skills.",
+  "/work/private/novo-projeto/README.md": "# Novo Projeto\n\n[![badge](x.svg)](y)\n\nA tiny CLI for invoices and billing.",
 };
+
+const LOCAL_REPOS = [
+  {
+    path: "/work/private/novo-projeto",
+    name: "novo-projeto",
+    originUrl: "https://github.com/calionauta/novo-projeto.git",
+    lastActivityAt: "2026-12-16T10:00:00.000Z",
+    projectId: null,
+  },
+  {
+    path: "/repos/gogogo",
+    name: "gogogo",
+    originUrl: null,
+    lastActivityAt: "2026-12-16T09:00:00.000Z",
+    projectId: "proj_gogogo",
+  },
+];
 
 const THREADS = {
   proj_gogogo: [
@@ -43,9 +61,21 @@ function systemOne(choice, confidence, probabilities) {
   });
 }
 
-async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, threads = THREADS, respond } = {}) {
+async function setup({
+  settings = {},
+  projects = PROJECTS,
+  readmes = READMES,
+  threads = THREADS,
+  respond,
+  hosts,
+  discovered,
+  createProject,
+} = {}) {
   const calls = [];
   const reads = [];
+  const hostReads = [];
+  const discoverCalls = [];
+  const createdProjects = [];
   const threadCalls = [];
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -64,18 +94,44 @@ async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, th
       includePersonal: true,
       autoPick: false,
       holdSend: true,
+      suggestLocalRepos: false,
       projectInstructions: "Prefer the repo the prompt names.",
       ...settings,
     },
     sdk: {
       projects: {
         list: async (args) => projects.filter((project) => args?.includePersonal === true || project.kind !== "personal"),
+        create: async (args) => {
+          createdProjects.push(args);
+          if (createProject) return createProject(args);
+          return {
+            id: "proj_new",
+            name: args.name,
+            kind: "standard",
+            gitRemoteUrl: null,
+            sources: [{ path: args.source.path, isDefault: true, hostId: args.source.hostId }],
+          };
+        },
       },
       files: {
-        read: async ({ path }) => {
-          reads.push(path);
+        read: async ({ path, hostId }) => {
+          if (hostId !== undefined) hostReads.push({ hostId, path });
+          else reads.push(path);
           if (!(path in readmes)) throw new Error("HTTP 404: Path does not exist");
           return { content: readmes[path] };
+        },
+      },
+      hosts: {
+        list: async () =>
+          hosts ?? [
+            { id: "host_server", lifecycle: { phase: "active" } },
+            { id: "host_mac", lifecycle: { phase: "suspended" } },
+          ],
+        experimental_discoverRepos: async ({ hostId }) => {
+          discoverCalls.push(hostId);
+          if (discovered instanceof Error) throw discovered;
+          const repos = Array.isArray(discovered) ? discovered : (discovered?.[hostId] ?? []);
+          return { repos, truncated: false, unreadableCount: 0 };
         },
       },
       threads: {
@@ -90,6 +146,9 @@ async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, th
   return {
     calls,
     reads,
+    hostReads,
+    discoverCalls,
+    createdProjects,
     threadCalls,
     harness,
     cleanup: () => {
@@ -331,6 +390,137 @@ test("CLI check reports the answer latency", async (t) => {
   const out = await env.harness.runCli(["check"]);
   assert.equal(out.exitCode, 0);
   assert.match(out.stdout, /Decision model answered in \d+ ms/);
+});
+
+test("suggestLocalRepos is off by default and never scans the host", async (t) => {
+  const env = await setup({ discovered: LOCAL_REPOS });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "work on the invoices CLI", hostId: "host_server" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(env.discoverCalls.length, 0);
+  assert.deepEqual(Object.keys(env.calls[0].body.questions.project.criteria), ["gogogo", "server-admin", "Personal"]);
+});
+
+test("local repo suggestions add not-in-bb repos to the criteria without their path", async (t) => {
+  const env = await setup({
+    settings: { suggestLocalRepos: true },
+    discovered: LOCAL_REPOS,
+    readmes: {
+      ...READMES,
+      "/work/private/novo-projeto/README.md": "# Novo Projeto\n\n[![badge](x.svg)](y)\n\nA tiny CLI for invoices and billing.",
+    },
+    respond: () => systemOne("novo-projeto", 0.92, { "novo-projeto": 0.92, gogogo: 0.05, "server-admin": 0.03 }),
+  });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "fix the invoice CLI", hostId: "host_server" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(env.discoverCalls[0], "host_server");
+  assert.deepEqual(env.hostReads, [{ hostId: "host_server", path: "/work/private/novo-projeto/README.md" }]);
+
+  const question = env.calls[0].body.questions.project;
+  assert.match(question.instructions, /local git repositories are not bb projects yet/);
+  assert.deepEqual(Object.keys(question.criteria), ["gogogo", "server-admin", "Personal", "novo-projeto"]);
+  assert.match(question.criteria["novo-projeto"], /not a bb project yet/);
+  assert.match(question.criteria["novo-projeto"], /About: Novo Projeto A tiny CLI for invoices and billing\./);
+  assert.match(question.criteria["novo-projeto"], /Git remote https:\/\/github\.com\/calionauta\/novo-projeto\.git/);
+  assert.doesNotMatch(question.criteria["novo-projeto"], /\/work\/private|\/repos\//);
+  for (const description of Object.values(question.criteria)) {
+    assert.doesNotMatch(description, /\/work\/private/);
+  }
+  assert.equal(outcome.decision.kind, "local_repo");
+  assert.equal(outcome.decision.projectName, "novo-projeto");
+  assert.equal(outcome.decision.localRepo.path, "/work/private/novo-projeto");
+  assert.equal(outcome.decision.localRepo.hostId, "host_server");
+  assert.equal(outcome.decision.confident, true);
+  assert.equal(outcome.decision.probabilities[0].kind, "local_repo");
+  assert.equal(outcome.decision.probabilities[0].localRepo.name, "novo-projeto");
+});
+
+test("local repo discovery is best effort: a failing scan leaves routing working", async (t) => {
+  const env = await setup({ settings: { suggestLocalRepos: true }, discovered: new Error("host offline") });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything", hostId: "host_server" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.kind, "project");
+  assert.equal(env.discoverCalls.length, 1);
+  assert.deepEqual(Object.keys(env.calls[0].body.questions.project.criteria), ["gogogo", "server-admin", "Personal"]);
+});
+
+test("host resolution uses the selected project's source host, then an active host", async (t) => {
+  let env = await setup({ settings: { suggestLocalRepos: true }, discovered: [] });
+  t.after(() => env.cleanup());
+  await env.harness.behavior.callRpc("route", { text: "anything", projectId: "proj_gogogo" });
+  assert.deepEqual(env.discoverCalls, ["host_gogogo"]);
+
+  env = await setup({ settings: { suggestLocalRepos: true }, discovered: [] });
+  t.after(() => env.cleanup());
+  await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.deepEqual(env.discoverCalls, ["host_server"]);
+});
+
+test("local repo discovery is cached per host and createProject invalidates that cache", async (t) => {
+  const env = await setup({
+    settings: { suggestLocalRepos: true },
+    discovered: LOCAL_REPOS,
+    readmes: {
+      ...READMES,
+      "/work/private/novo-projeto/README.md": "A tiny CLI for invoices and billing.",
+    },
+  });
+  t.after(() => env.cleanup());
+  await env.harness.behavior.callRpc("route", { text: "one", hostId: "host_server" });
+  await env.harness.behavior.callRpc("route", { text: "two", hostId: "host_server" });
+  assert.equal(env.discoverCalls.length, 1);
+  assert.equal(env.hostReads.length, 1);
+
+  const created = await env.harness.behavior.callRpc("createProject", {
+    hostId: "host_server",
+    path: "/work/private/novo-projeto",
+    name: "Invoices CLI",
+  });
+  assert.deepEqual(created, { status: "ok", projectId: "proj_new", projectName: "Invoices CLI" });
+  assert.deepEqual(env.createdProjects, [
+    { name: "Invoices CLI", source: { type: "local_path", hostId: "host_server", path: "/work/private/novo-projeto" } },
+  ]);
+
+  await env.harness.behavior.callRpc("route", { text: "three", hostId: "host_server" });
+  assert.equal(env.discoverCalls.length, 2);
+});
+
+test("createProject returns a typed error when the project cannot be created", async (t) => {
+  const env = await setup({
+    createProject: () => {
+      throw new Error("Project already exists at this path");
+    },
+  });
+  t.after(() => env.cleanup());
+  const result = await env.harness.behavior.callRpc("createProject", {
+    hostId: "host_server",
+    path: "/work/private/novo-projeto",
+    name: "Invoices CLI",
+  });
+  assert.equal(result.status, "error");
+  assert.match(result.error.message, /already exists/);
+});
+
+test("localRepoOptions dedupes labels, omits paths and survives a missing README", () => {
+  const options = localRepoOptions(
+    [
+      { hostId: "h", path: "/secret/one", name: "app", originUrl: "https://github.com/u/one.git", lastActivityAt: "2026-01-01T00:00:00.000Z" },
+      { hostId: "h", path: "/secret/two", name: "app", originUrl: null, lastActivityAt: "2026-01-01T00:00:00.000Z" },
+    ],
+    new Map([["/secret/one", "# App\n\nDoes things."]]),
+  );
+  assert.deepEqual(options.map((option) => option.label), ["app", "app (2)"]);
+  assert.match(options[0].description, /About: App Does things\./);
+  assert.doesNotMatch(options[0].description, /\/secret/);
+  assert.deepEqual(dedupeOptionLabels([...projectOptions(PROJECTS), ...options]).map((option) => option.label), [
+    "gogogo",
+    "server-admin",
+    "Personal",
+    "app",
+    "app (2)",
+  ]);
 });
 
 test("readmeSummary strips markdown, badges, links and code, and truncates on a word", () => {

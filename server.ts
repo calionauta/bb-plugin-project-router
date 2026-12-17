@@ -2,20 +2,43 @@ import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPlugin
 import { z } from "zod";
 import {
   decisionFromAnswer,
+  dedupeOptionLabels,
+  localRepoOptions,
   personalProjectId,
   projectOptions,
   systemOneResponseSchema,
+  type LocalRepo,
+  type LocalRepoOption,
   type ProjectOption,
   type ProjectProfile,
+  type RoutingOption,
 } from "./lib/decision.ts";
 
+const localRepoSchema = z.object({
+  hostId: z.string(),
+  path: z.string(),
+  name: z.string(),
+  originUrl: z.string().nullable(),
+  lastActivityAt: z.string(),
+});
+
 const decisionSchema = z.object({
+  kind: z.enum(["project", "local_repo"]),
   projectId: z.string(),
   projectName: z.string(),
+  localRepo: localRepoSchema.nullable(),
   confidence: z.number(),
   confident: z.boolean(),
   threshold: z.number(),
-  probabilities: z.array(z.object({ projectId: z.string(), name: z.string(), probability: z.number() })),
+  probabilities: z.array(
+    z.object({
+      projectId: z.string(),
+      name: z.string(),
+      probability: z.number(),
+      kind: z.enum(["project", "local_repo"]),
+      localRepo: localRepoSchema.nullable(),
+    }),
+  ),
   model: z.string(),
   latencyMs: z.number(),
 });
@@ -40,6 +63,7 @@ const healthSchema = z.object({
 const configSchema = z.object({
   autoPick: z.boolean(),
   holdSend: z.boolean(),
+  suggestLocalRepos: z.boolean(),
   threshold: z.number(),
   personalProjectId: z.string().nullable(),
   configured: z.boolean(),
@@ -51,10 +75,27 @@ const configSchema = z.object({
 
 const checkSchema = z.object({ ok: z.boolean(), latencyMs: z.number().nullable(), error: routeErrorSchema.nullable() });
 
+const createProjectOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ok"), projectId: z.string(), projectName: z.string() }),
+  z.object({ status: z.literal("error"), error: routeErrorSchema }),
+]);
+
 export const rpcContract = defineRpcContract({
   route: {
-    input: z.object({ text: z.string().trim().min(1).max(4000) }),
+    input: z.object({
+      text: z.string().trim().min(1).max(4000),
+      hostId: z.string().optional(),
+      projectId: z.string().optional(),
+    }),
     output: routeOutcomeSchema,
+  },
+  createProject: {
+    input: z.object({
+      hostId: z.string().min(1),
+      path: z.string().min(1),
+      name: z.string().trim().min(1).max(80),
+    }),
+    output: createProjectOutcomeSchema,
   },
   config: {
     input: z.object({}),
@@ -75,6 +116,7 @@ type RouterConfig = {
   projectInstructions: string;
   autoPick: boolean;
   holdSend: boolean;
+  suggestLocalRepos: boolean;
 };
 
 class DecisionFailure extends Error {
@@ -147,6 +189,13 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Lets the decision model pick the Personal project when no project fits the prompt.",
       default: true,
     },
+    suggestLocalRepos: {
+      type: "boolean",
+      label: "Suggest local repos that aren't projects yet",
+      description:
+        "Also considers recent git repositories on this machine that are not in bb. Their name, git remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click.",
+      default: false,
+    },
     projectInstructions: {
       type: "string",
       label: "Extra routing instructions",
@@ -159,6 +208,7 @@ export default async function plugin(bb: BbPluginApi) {
   let catalog: { at: number; signature: string; options: ProjectOption[] } | null = null;
   let catalogBuilding: Promise<ProjectOption[]> | null = null;
   let health: { at: number; error: RouteError | null } | null = null;
+  const localReposCache = new Map<string, { at: number; options: LocalRepoOption[] }>();
 
   function rawSettings(values: Record<string, string | number | boolean | undefined>) {
     const baseUrl = String(values.baseUrl ?? "").trim().replace(/\/+$/, "");
@@ -173,6 +223,7 @@ export default async function plugin(bb: BbPluginApi) {
       projectInstructions: String(values.projectInstructions ?? "").trim(),
       autoPick: values.autoPick === true,
       holdSend: values.holdSend !== false,
+      suggestLocalRepos: values.suggestLocalRepos === true,
     };
   }
 
@@ -236,6 +287,47 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** Recent repos on one machine that are not bb projects; README read once per cache window. */
+  async function localRepoOptionsForHost(hostId: string): Promise<LocalRepoOption[]> {
+    const cached = localReposCache.get(hostId);
+    if (cached !== undefined && Date.now() - cached.at < CATALOG_TTL_MS) return cached.options;
+    const found = await bb.sdk.hosts.experimental_discoverRepos({ hostId });
+    const repos: LocalRepo[] = found.repos
+      .filter((repo) => repo.projectId === null)
+      .map((repo) => ({
+        hostId,
+        path: repo.path,
+        name: repo.name,
+        originUrl: repo.originUrl,
+        lastActivityAt: repo.lastActivityAt,
+      }));
+    const readmes = new Map<string, string | null>();
+    await Promise.all(
+      repos.map(async (repo) => {
+        const content = await bb.sdk.files
+          .read({ hostId, path: `${repo.path}/README.md` })
+          .then((file) => (typeof file.content === "string" ? file.content : null))
+          .catch(() => null);
+        readmes.set(repo.path, content);
+      }),
+    );
+    const options = localRepoOptions(repos, readmes);
+    localReposCache.set(hostId, { at: Date.now(), options });
+    return options;
+  }
+
+  /** Host the composer's new thread targets, falling back to the selected project's host or an active host. */
+  async function resolveHostId(hostId: string | undefined, projectId: string | undefined): Promise<string | null> {
+    if (hostId !== undefined && hostId !== "") return hostId;
+    const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
+    const project = projectId === undefined ? undefined : projects.find((entry) => entry.id === projectId);
+    const source = project?.sources.find((entry) => entry.isDefault) ?? project?.sources[0];
+    if (source !== undefined && typeof source.hostId === "string" && source.hostId !== "") return source.hostId;
+    const hosts = await bb.sdk.hosts.list().catch(() => []);
+    const active = hosts.find((host) => host.lifecycle?.phase === "active") ?? hosts[0];
+    return active?.id ?? null;
+  }
+
   function recordHealth(error: RouteError | null) {
     health = { at: Date.now(), error };
   }
@@ -256,7 +348,7 @@ export default async function plugin(bb: BbPluginApi) {
     return new DecisionFailure("unknown", message);
   }
 
-  async function callDecision(config: RouterConfig, options: readonly ProjectOption[], state: Record<string, string>, instructions: string) {
+  async function callDecision(config: RouterConfig, options: readonly RoutingOption[], state: Record<string, string>, instructions: string) {
     const started = performance.now();
     let response: Response;
     try {
@@ -299,18 +391,24 @@ export default async function plugin(bb: BbPluginApi) {
     return { payload, latencyMs: Math.round(performance.now() - started) };
   }
 
-  function instructionsFor(config: RouterConfig): string {
+  function instructionsFor(config: RouterConfig, hasLocalRepos: boolean): string {
     return [
       "Pick the project this prompt wants to work in.",
       "Judge by each project's description, its README summary, its recent thread titles, where its files live and its git remote.",
       config.includePersonal ? "Pick the Personal option only when no project fits the prompt." : "",
+      hasLocalRepos
+        ? "Options described as local git repositories are not bb projects yet; pick one only when it matches the prompt better than every project option."
+        : "",
       config.projectInstructions,
     ]
       .filter(Boolean)
       .join(" ");
   }
 
-  async function routeText(text: string): Promise<z.infer<typeof routeOutcomeSchema>> {
+  async function routeText(
+    text: string,
+    context: { hostId?: string; projectId?: string } = {},
+  ): Promise<z.infer<typeof routeOutcomeSchema>> {
     let config: RouterConfig;
     try {
       config = await routerConfig();
@@ -319,17 +417,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
     try {
       const all = await catalogOptions();
-      const options = config.includePersonal ? all : all.filter((option) => option.project.kind !== "personal");
+      const projects = config.includePersonal ? all : all.filter((option) => option.project.kind !== "personal");
+      let options: RoutingOption[] = projects;
+      if (config.suggestLocalRepos) {
+        try {
+          const hostId = await resolveHostId(context.hostId, context.projectId);
+          if (hostId !== null) {
+            const local = await localRepoOptionsForHost(hostId);
+            if (local.length > 0) options = dedupeOptionLabels([...projects, ...local]);
+          }
+        } catch {
+          // Local discovery is best effort: an offline host or failed scan leaves the project choices intact.
+        }
+      }
+      const hasLocalRepos = options.some((option) => option.kind === "local_repo");
       if (options.length === 0) throw new DecisionFailure("setup", "No projects to choose from.");
-      if (options.length === 1) {
+      if (options.length === 1 && options[0].kind === "project") {
         const only = options[0];
         const decision = {
+          kind: "project" as const,
           projectId: only.project.id,
           projectName: only.project.name,
+          localRepo: null,
           confidence: 1,
           confident: true,
           threshold: config.threshold,
-          probabilities: [{ projectId: only.project.id, name: only.label, probability: 1 }],
+          probabilities: [{ projectId: only.project.id, name: only.label, probability: 1, kind: "project" as const, localRepo: null }],
           model: `${config.model} (only one option, model skipped)`,
           latencyMs: 0,
         };
@@ -340,7 +453,7 @@ export default async function plugin(bb: BbPluginApi) {
         config,
         options,
         { prompt: text.slice(0, 4000) },
-        instructionsFor(config),
+        instructionsFor(config, hasLocalRepos),
       );
       const parsed = systemOneResponseSchema.parse(payload);
       const decision = decisionFromAnswer(parsed.answers.project, options, config.threshold, config.model, latencyMs);
@@ -374,7 +487,22 @@ export default async function plugin(bb: BbPluginApi) {
       health: healthView(),
       baseUrl: config.baseUrl,
       model: config.model,
+      suggestLocalRepos: config.suggestLocalRepos,
     };
+  }
+
+  async function createProjectFromRepo(input: { hostId: string; path: string; name: string }) {
+    try {
+      const project = await bb.sdk.projects.create({
+        name: input.name.trim(),
+        source: { type: "local_path", hostId: input.hostId, path: input.path },
+      });
+      localReposCache.delete(input.hostId);
+      return { status: "ok" as const, projectId: project.id, projectName: project.name };
+    } catch (cause) {
+      const failure = failureOf(cause, "");
+      return { status: "error" as const, error: { kind: failure.kind, message: failure.message } };
+    }
   }
 
   async function checkModel(): Promise<z.infer<typeof checkSchema>> {
@@ -404,7 +532,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
-    route: async ({ text }) => routeText(text),
+    route: async ({ text, hostId, projectId }) => routeText(text, { hostId, projectId }),
+    createProject: async (input) => createProjectFromRepo(input),
     config: async () => configView(),
     check: async () => checkModel(),
   });
@@ -455,19 +584,42 @@ export default async function plugin(bb: BbPluginApi) {
           json: { type: "boolean", description: "Print the options as JSON" },
         },
         run: async (input) => {
-          const options = await catalogOptions();
+          let options: RoutingOption[] = await catalogOptions();
+          const config = rawSettings(await settings.get());
+          if (config.suggestLocalRepos) {
+            try {
+              const hostId = await resolveHostId(undefined, undefined);
+              if (hostId !== null) {
+                const local = await localRepoOptionsForHost(hostId);
+                if (local.length > 0) options = dedupeOptionLabels([...options, ...local]);
+              }
+            } catch {
+              // Catalog still lists projects when local discovery fails.
+            }
+          }
           if (input.options.json) {
             return {
               exitCode: 0,
               stdout:
                 JSON.stringify(
-                  options.map((option) => ({ label: option.label, id: option.project.id, description: option.description })),
+                  options.map((option) => ({
+                    label: option.label,
+                    id: option.kind === "project" ? option.project.id : option.repo.path,
+                    kind: option.kind,
+                    description: option.description,
+                  })),
                   null,
                   2,
                 ) + "\n",
             };
           }
-          const lines = options.flatMap((option) => [`${option.label} (${option.project.id})`, `  ${option.description}`, ""]);
+          const lines = options.flatMap((option) => [
+            option.kind === "project"
+              ? `${option.label} (${option.project.id})`
+              : `${option.label} (${option.repo.path}, not in bb yet)`,
+            `  ${option.description}`,
+            "",
+          ]);
           return { exitCode: 0, stdout: lines.join("\n").trimEnd() + "\n" };
         },
       }),
