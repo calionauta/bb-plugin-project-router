@@ -1,9 +1,15 @@
 {
   "name": "bb-plugin-project-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "keywords": [
-    "bb-plugin"
+    "bb-plugin",
+    "project-routing",
+    "new-thread",
+    "composer",
+    "classifier",
+    "decision-model",
+    "typesafe"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -11,14 +17,20 @@
   },
   "bb": {
     "name": "Project Router",
-    "description": "Pick the new thread's project from the prompt with a configurable System One decision model. Turn it on with the folder-search icon in the New thread composer (or start it on with autoPick); a card above the composer shows the pick, confidence and sends you to settings when the model is missing or failing. Validate from a shell with `bb project-router route`, `catalog` and `check`.",
+    "description": "Set a new thread's project from its prompt before you send it.",
     "branding": {
       "icon": "FolderSearch"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
   },
-  "bbMarketplace": {},
+  "bbMarketplace": {
+    "category": "thread-management",
+    "screenshots": [
+      "./screenshots/project-picked.png",
+      "./screenshots/unsure.png"
+    ]
+  },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.1",
     "zod": "^4.6.5"

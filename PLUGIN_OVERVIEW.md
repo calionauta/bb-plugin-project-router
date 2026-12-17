@@ -1,8 +1,24 @@
-# Project Router — overview
+## What you get
 
-- **Server** (`server.ts`): settings (`baseUrl`, `model`, `apiKey` secret, `threshold`, `autoPick`, `holdSend`, `includePersonal`, `projectInstructions`); RPCs `route({text})` (returns `{status:"ok",decision}` or `{status:"error",error:{kind,message}}` — typed failure classes: setup, auth, quota, timeout, network, endpoint, server, response, unknown), `config({})` (autoPick, holdSend, threshold, personalProjectId, configured, apiKeySet, health, baseUrl, model — never needs the API key and only lists projects, never reads READMEs/threads) and `check({})` (probes the endpoint with at most two projects and records health); CLI `route <prompt> [--json]`, `catalog [--json]`, `check`.
-- **Signals** (`lib/decision.ts` + `catalogOptions`): each project criterion = name + README summary (markdown/badges/links/code stripped, ~260 chars) + 5 most recent thread titles (README and per-project thread list read in parallel via `bb.sdk.files.read` / `bb.sdk.threads.list`, failures tolerated) + default source path + git remote. Cached in memory for 10 minutes keyed by project ids/names/paths. Personal is described as "no project fits".
-- **App** (`app.tsx`): a `new-thread` composer customization — `RouterToggle` action (folder-search icon + radix tooltip, disabled with reason when not configured, starts on when `autoPick`) and `RouterBanner` (custom card with `chrome: "bare"`): pending spinner (`ActivityMotion` spin), confident applied / suggests + **Use** button, low confidence with top-two **Use …** buttons and `Badge` percentages, error card with title + hint + technical message + Retry/Open settings, setup card with Open settings (`useBbNavigate().experimental_toSettings()`). Per-composer state lives in a module map keyed by `composer.key` (project switch remounts surfaces). Config is cached module-wide and refreshed on mount and window focus.
-- **Hold send**: `holdSend` (default on) installs capture-phase listeners on the closest `[data-app-composer]` for Enter-in-editor, submit, click and touch pointerup on `button[type="submit"][data-promptbox-submit-action]` while the current draft has no settled outcome; the send button is dimmed (`aria-disabled` + opacity) meanwhile. The SDK has no send-guard API, so this is a DOM shortcut (marked `shortcut:` in code; selectors follow Magic Compose's).
-- **Settings section** (`app.slots.settingsSection`): `SettingsStatus` renders connection badge (Connected / Failing / Not tested yet / Not set up), last attempt age, effective endpoint/model/key presence/threshold/switches, **Test decision model** button (calls `check`; disabled until configured) and the typed error block. Reloads on setting changes, on window focus and on a 2.5 s poll (secret edits do not appear in `useSettings().values`).
-- **Tests** (`test/router.test.mjs`): 18 `node --test` cases with a fake host and stubbed fetch — criteria contents (README/threads/path/remote), missing README tolerated, low confidence, excluding Personal, single option, unknown option, HTTP 401/403/429/402/404/503 classes, network/timeout, missing key, config + health transitions, check probe, CLI route/catalog/check, readmeSummary, label dedupe.
+Project Router fills the New thread composer's project picker from the prompt you are typing, before you send it. A card above the composer shows the pick, how confident the decision model is, and one click to use a suggested project.
+
+- A confident pick sets the project picker while you type.
+- A project you chose yourself is never overwritten; the card offers a **Use** button for it instead.
+- When the model is unsure, it shows the two most likely projects with percentages to pick from.
+- Sending is held briefly while the pick is decided, so a thread is not created in the wrong project.
+- If the decision model is missing or failing, the card says so in plain words and links to the plugin settings.
+
+## How it works
+
+The plugin describes every project to a TypeSafe System One decision model: its name, the start of its README, its five most recent thread titles, its folder and its git remote. Those signals are cached for ten minutes. The model answers with one project and a confidence score; the plugin applies it automatically when the score is at least the configured threshold.
+
+## Requirements
+
+- A TypeSafe System One endpoint and an API key. The default endpoint is https://api.typesafe.ai/v1 with model `jev-latest`; any gateway that speaks the same API works, and the endpoint, model and key are set in Settings → Project Router.
+- Nothing else: no other plugin and no local service.
+
+## Settings and checks
+
+Settings → Project Router holds the endpoint, model, API key, confidence threshold, and switches for automatic start, holding send and offering "Don't work in a project". The same page shows whether the model is reachable, with a **Test decision model** button. From a shell, `bb project-router catalog` prints what the model sees, and `bb project-router route "<prompt>"` dry-runs a pick.
+
+Source: https://github.com/calionauta/bb-plugin-project-router

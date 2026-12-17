@@ -93,8 +93,9 @@ export default async function plugin(bb: BbPluginApi) {
     baseUrl: {
       type: "string",
       label: "Decision API base URL",
-      description: "Any endpoint that speaks TypeSafe's System One API; the plugin posts to {baseUrl}/systemone.",
-      default: "http://100.67.23.55:3000/typesafe/v1",
+      description:
+        "Any endpoint that speaks TypeSafe's System One API (e.g. https://api.typesafe.ai/v1 or your own gateway); the plugin posts to {baseUrl}/systemone.",
+      default: "https://api.typesafe.ai/v1",
       experimental_schema: z.string().refine(
         (value) => {
           try {

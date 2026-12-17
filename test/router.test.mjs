@@ -19,7 +19,7 @@ const PROJECTS = [
     gitRemoteUrl: "https://github.com/calionauta/server-blueprint.git",
     sources: [{ path: "/repos/server-blueprint", isDefault: true }],
   },
-  { id: "proj_personal", name: "Personal", kind: "personal", gitRemoteUrl: null, sources: [{ path: "/home/deploy", isDefault: true }] },
+  { id: "proj_personal", name: "Personal", kind: "personal", gitRemoteUrl: null, sources: [{ path: "/repos/personal", isDefault: true }] },
 ];
 
 const READMES = {
