@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { PhaseRing } from "@/components/ui/phase-ring";
 import { TooltipContent, TooltipProvider, TooltipRoot, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+import { cn, routeDelayMs } from "@/lib/utils";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
@@ -51,6 +51,7 @@ type PluginConfig = {
   holdSend: boolean;
   suggestLocalRepos: boolean;
   threshold: number;
+  throttleMs: number;
   personalProjectId: string | null;
   configured: boolean;
   apiKeySet: boolean;
@@ -65,6 +66,7 @@ type Entry = {
   phase: "waiting" | "requesting" | null;
   phaseStartedAt: number;
   phaseDurationMs: number;
+  lastRouteAt: number;
   pendingText: string | null;
   settledText: string | null;
   outcome: Outcome | null;
@@ -81,6 +83,7 @@ const EMPTY: Entry = {
   phase: null,
   phaseStartedAt: 0,
   phaseDurationMs: 0,
+  lastRouteAt: 0,
   pendingText: null,
   settledText: null,
   outcome: null,
@@ -280,18 +283,30 @@ function RouterToggle() {
   const config = useConfig();
   const configured = config?.configured === true;
   const enabled = configured && entry.enabled;
-  const tooltip =
+  const pauseMs = entry.phaseDurationMs > 0 ? entry.phaseDurationMs : ROUTE_DEBOUNCE_MS;
+  const seconds = Math.round(pauseMs / 100) / 10;
+  const throttled = pauseMs > ROUTE_DEBOUNCE_MS;
+  const title = `Project Router — ${
+    config === null ? "loading" : !configured ? "not set up" : enabled ? "on" : "off"
+  }`;
+  const description =
     config === null
-      ? "Project Router is loading its settings…"
+      ? "Loading its settings…"
       : !configured
-        ? "Project Router isn't set up yet — add a decision model in settings"
+        ? "Add a decision model in settings."
         : !enabled
-          ? "Project Router is off: click to pick this thread's project from the prompt"
-          : entry.phase === "waiting"
-            ? "Project Router will route this draft after you stop typing"
-            : entry.phase === "requesting"
-              ? "Asking the decision model for this thread's project…"
-              : "Project Router is on: picks this thread's project from the prompt";
+          ? "Click to pick this thread's project from the prompt."
+          : "Picks this thread's project from the prompt. Click to mute for this composer.";
+  let status: string | null = null;
+  if (enabled && entry.phase !== null) {
+    status =
+      entry.phase === "waiting"
+        ? throttled
+          ? `Routing throttle cooldown — the ring fills over ${seconds} s until the next decision check can start. Sending waits.`
+          : `Waiting for a typing pause — the ring fills over ${seconds} s until routing starts. Sending waits.`
+        : "Asking the decision model which project fits… The ring spins while the answer is pending; sending waits until the picker is set.";
+  }
+  const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
   return (
     <TooltipProvider delayDuration={200}>
       <TooltipRoot>
@@ -301,7 +316,7 @@ function RouterToggle() {
               type="button"
               variant="ghost"
               size="icon"
-              aria-label={tooltip}
+              aria-label={label}
               aria-pressed={enabled}
               aria-busy={enabled && entry.phase !== null}
               disabled={!configured}
@@ -341,7 +356,20 @@ function RouterToggle() {
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent side="top">{tooltip}</TooltipContent>
+        <TooltipContent side="top" className="max-w-[19rem] p-2.5">
+          <div className="space-y-1.5">
+            <div>
+              <div className="font-medium text-foreground">{title}</div>
+              <div className="mt-0.5 text-muted-foreground">{description}</div>
+            </div>
+            {status === null ? null : (
+              <div className="space-y-0.5 border-t border-border pt-1.5">
+                <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Now</div>
+                <div className="text-foreground/90">{status}</div>
+              </div>
+            )}
+          </div>
+        </TooltipContent>
       </TooltipRoot>
     </TooltipProvider>
   );
@@ -620,6 +648,7 @@ function RouterBanner() {
         phase: "requesting",
         phaseStartedAt: Date.now(),
         phaseDurationMs: 0,
+        lastRouteAt: Date.now(),
         pendingText: value,
         settledText: null,
         outcome: null,
@@ -707,19 +736,31 @@ function RouterBanner() {
     }
     const current = entryOf(key);
     if (current.pendingText === text || current.settledText === text) return;
+    const wait = routeDelayMs({
+      now: Date.now(),
+      lastStartedAt: entryOf(key).lastRouteAt,
+      throttleMs: config?.throttleMs ?? 15000,
+      debounceMs: ROUTE_DEBOUNCE_MS,
+    });
     patch(key, {
       pendingText: text,
       phase: "waiting",
       phaseStartedAt: Date.now(),
-      phaseDurationMs: ROUTE_DEBOUNCE_MS,
+      phaseDurationMs: wait,
       outcome: null,
       applied: false,
       automatic: false,
       dismissed: false,
     });
-    const timer = setTimeout(() => route(text), ROUTE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [configured, entry.enabled, isNewThread, key, route, text]);
+    const timer = setTimeout(() => route(text), wait);
+    return () => {
+      clearTimeout(timer);
+      const after = entryOf(key);
+      if (after.phase === "waiting" && after.pendingText === text) {
+        patch(key, { phase: null, phaseStartedAt: 0, phaseDurationMs: 0, pendingText: null });
+      }
+    };
+  }, [config?.throttleMs, configured, entry.enabled, isNewThread, key, route, text]);
 
   const holding =
     configured && isNewThread && entry.enabled && (config?.holdSend ?? true) && text !== "" && (entry.pendingText !== null || entry.settledText !== text);
@@ -776,7 +817,9 @@ function RouterBanner() {
       button.style.cursor = "not-allowed";
       button.title =
         entry.phase === "waiting"
-          ? "Waiting for a typing pause before Project Router asks the decision model — sending waits"
+          ? entry.phaseDurationMs > ROUTE_DEBOUNCE_MS
+            ? "Waiting for the routing throttle before Project Router asks the decision model — sending waits"
+            : "Waiting for a typing pause before Project Router asks the decision model — sending waits"
           : "Asking the decision model which project fits — sending waits for the answer";
     }
     return () => {
@@ -933,11 +976,19 @@ function RouterBanner() {
     if (entry.pendingText !== null) {
       content =
         entry.phase === "waiting" ? (
-          <BannerCard
-            icon={<Icon name="Clock" className="size-4" />}
-            title="Waiting for a typing pause…"
-            subtitle="Project Router checks this draft once you stop typing — sending waits until the picker is decided"
-          />
+          entry.phaseDurationMs > ROUTE_DEBOUNCE_MS ? (
+            <BannerCard
+              icon={<Icon name="Clock" className="size-4" />}
+              title="Waiting for the routing throttle…"
+              subtitle={`Next decision check can start when the ring is full (${Math.round(entry.phaseDurationMs / 100) / 10} s) — sending waits until the picker is decided`}
+            />
+          ) : (
+            <BannerCard
+              icon={<Icon name="Clock" className="size-4" />}
+              title="Waiting for a typing pause…"
+              subtitle="Project Router checks this draft once you stop typing — sending waits until the picker is decided"
+            />
+          )
         ) : (
           <BannerCard
             icon={<ActivityMotion motion="spin" icon="FolderSearch" iconClassName="size-4" />}
@@ -1126,6 +1177,7 @@ function SettingsStatus() {
             ["Hold send while deciding", config.holdSend ? "on" : "off"],
             ["Suggest local repos not in bb", config.suggestLocalRepos ? "on" : "off"],
             ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
+            ["Routing throttle", `${config.throttleMs} ms`],
           ].map(([label, value]) => (
             <div key={label} className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0">
               <dt className="text-muted-foreground">{label}</dt>

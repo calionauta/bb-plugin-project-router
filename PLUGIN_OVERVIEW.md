@@ -20,6 +20,6 @@ The plugin describes each project to a TypeSafe System One decision model: name,
 
 ## Settings and checks
 
-Settings → Project Router holds the endpoint, model, key, threshold, and switches for auto-run, hold-send, local repo suggestions and offering "Don't work in a project". It shows reachability and has a **Test decision model** button. `bb project-router catalog` prints what the model sees; `bb project-router route "<prompt>"` dry-runs a pick.
+Settings → Project Router holds the endpoint, model, key, threshold, routing throttle, and switches for auto-run, hold-send, local repo suggestions and offering "Don't work in a project". It shows reachability and has a **Test decision model** button. `bb project-router catalog` prints what the model sees; `bb project-router route "<prompt>"` dry-runs a pick.
 
 Source: https://github.com/calionauta/bb-plugin-project-router

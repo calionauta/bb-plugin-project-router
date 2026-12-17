@@ -15,3 +15,15 @@ export function formatHomePathForDisplay(pathValue: string): string {
     ? pathValue
     : `~${pathValue.slice(homePrefix.length)}`;
 }
+
+/** Wait before the next decision call: typing debounce, but never sooner than the throttle window after the last call. */
+export function routeDelayMs(args: {
+  now: number;
+  lastStartedAt: number;
+  throttleMs: number;
+  debounceMs: number;
+}): number {
+  if (args.lastStartedAt === 0) return args.debounceMs;
+  const sinceLast = args.lastStartedAt + args.throttleMs - args.now;
+  return Math.max(0, args.debounceMs, sinceLast);
+}

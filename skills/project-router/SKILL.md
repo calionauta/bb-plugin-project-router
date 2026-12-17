@@ -5,7 +5,7 @@ description: Pick a new BB thread's project from its prompt with the configured 
 
 # Project Router
 
-The `project-router` plugin fills the New thread composer's project picker from the prompt when its folder-search toggle in the composer is on (or `autoPick` makes it start on); while waiting for the typing pause the toggle ring fills, then spins while the decision model is asked, and the composer card and disabled send button show the waiting/asking states. At or above the threshold the pick is applied automatically and the card offers **Change project…** and **Clear project**.
+The `project-router` plugin fills the New thread composer's project picker from the prompt when its folder-search toggle in the composer is on (or `autoPick` makes it start on); while waiting for the typing pause the toggle ring fills, then spins while the decision model is asked, and the composer card and disabled send button show the waiting/asking states, and the toggle tooltip separates its own state/action from a **Now** block for the active wait or request. At or above the threshold the pick is applied automatically and the card offers **Change project…** and **Clear project**.
 
 ## Commands
 
@@ -18,7 +18,7 @@ The `project-router` plugin fills the New thread composer's project picker from 
 `bb plugin config project-router` lists them; set with `bb plugin config project-router set <key> <value>`:
 
 - `baseUrl` (`{baseUrl}/systemone` System One endpoint), `model`, `apiKey` (secret)
-- `threshold` (confidence that sets the picker automatically, default 0.8)
+- `threshold` (confidence that sets the picker automatically, default 0.8), `throttleMs` (minimum ms between decision calls while a prompt changes, default 15000, 3000–120000)
 - `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `suggestLocalRepos` (also consider recent non-project git repos, default off), `projectInstructions`
 
 Settings → Project Router shows the same plus a **Decision model status** section with **Test decision model**.

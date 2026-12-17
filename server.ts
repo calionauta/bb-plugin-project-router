@@ -65,6 +65,7 @@ const configSchema = z.object({
   holdSend: z.boolean(),
   suggestLocalRepos: z.boolean(),
   threshold: z.number(),
+  throttleMs: z.number(),
   personalProjectId: z.string().nullable(),
   configured: z.boolean(),
   apiKeySet: z.boolean(),
@@ -113,6 +114,7 @@ type RouterConfig = {
   apiKey: string;
   threshold: number;
   includePersonal: boolean;
+  throttleMs: number;
   projectInstructions: string;
   autoPick: boolean;
   holdSend: boolean;
@@ -169,6 +171,13 @@ export default async function plugin(bb: BbPluginApi) {
       default: 0.8,
       experimental_schema: z.number().min(0).max(1),
     },
+    throttleMs: {
+      type: "number",
+      label: "Routing throttle (ms)",
+      description: "Minimum time between decision model calls while a prompt changes; 3000–120000 ms.",
+      default: 15000,
+      experimental_schema: z.number().int().min(3000).max(120000),
+    },
     autoPick: {
       type: "boolean",
       label: "Run automatically in New thread composers",
@@ -219,6 +228,7 @@ export default async function plugin(bb: BbPluginApi) {
       model,
       apiKey,
       threshold: Number(values.threshold ?? 0.8),
+      throttleMs: Number(values.throttleMs ?? 15000),
       includePersonal: values.includePersonal !== false,
       projectInstructions: String(values.projectInstructions ?? "").trim(),
       autoPick: values.autoPick === true,
@@ -481,6 +491,7 @@ export default async function plugin(bb: BbPluginApi) {
       autoPick: config.autoPick,
       holdSend: config.holdSend,
       threshold: config.threshold,
+      throttleMs: config.throttleMs,
       personalProjectId: personalProjectId(projects),
       configured: config.apiKey !== "" && config.baseUrl !== "" && config.model !== "",
       apiKeySet: config.apiKey !== "",

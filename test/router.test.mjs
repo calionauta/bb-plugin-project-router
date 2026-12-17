@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { dedupeOptionLabels, localRepoOptions, projectOptions, readmeSummary } from "../lib/decision.ts";
+import { routeDelayMs } from "../lib/utils.ts";
 
 const PROJECTS = [
   {
@@ -91,6 +92,7 @@ async function setup({
       model: "jev-latest",
       apiKey: "secret-key",
       threshold: 0.8,
+      throttleMs: 15000,
       includePersonal: true,
       autoPick: false,
       holdSend: true,
@@ -300,6 +302,7 @@ test("a missing API key reports setup without calling the model", async (t) => {
 test("config reports settings, setup state and health; a failed route flips health to error until a good call", async (t) => {
   let fail = true;
   const env = await setup({
+    settings: { throttleMs: 5000 },
     respond: () => (fail ? new Response("bad key", { status: 401 }) : systemOne("gogogo", 0.93)),
   });
   t.after(() => env.cleanup());
@@ -308,6 +311,7 @@ test("config reports settings, setup state and health; a failed route flips heal
   assert.equal(config.autoPick, false);
   assert.equal(config.holdSend, true);
   assert.equal(config.threshold, 0.8);
+  assert.equal(config.throttleMs, 5000);
   assert.equal(config.personalProjectId, "proj_personal");
   assert.equal(config.configured, true);
   assert.equal(config.apiKeySet, true);
@@ -586,4 +590,11 @@ test("a single-option route skips the model and leaves health unknown", async (t
   assert.equal(env.calls.length, 0);
   const config = await env.harness.behavior.callRpc("config", {});
   assert.equal(config.health.state, "unknown");
+});
+
+test("routeDelayMs waits for the typing pause, then respects the throttle after the last call", () => {
+  assert.equal(routeDelayMs({ now: 0, lastStartedAt: 0, throttleMs: 15000, debounceMs: 350 }), 350);
+  assert.equal(routeDelayMs({ now: 1000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 15000);
+  assert.equal(routeDelayMs({ now: 10000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 6000);
+  assert.equal(routeDelayMs({ now: 17000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 350);
 });
