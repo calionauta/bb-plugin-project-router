@@ -65,8 +65,8 @@ type Entry = {
   settledText: string | null;
   outcome: Outcome | null;
   applied: boolean;
-  lastAuto: string | null;
-  initialProject: string | null;
+  automatic: boolean;
+  dismissed: boolean;
   seq: number;
   confirmRepo: ConfirmRepo | null;
 };
@@ -78,8 +78,8 @@ const EMPTY: Entry = {
   settledText: null,
   outcome: null,
   applied: false,
-  lastAuto: null,
-  initialProject: null,
+  automatic: false,
+  dismissed: false,
   seq: 0,
   confirmRepo: null,
 };
@@ -303,6 +303,8 @@ function RouterToggle() {
                         settledText: null,
                         outcome: null,
                         applied: false,
+                        automatic: false,
+                        dismissed: false,
                         confirmRepo: null,
                       },
                 );
@@ -342,13 +344,21 @@ function RepoBadges({ repo }: { repo: LocalRepo }) {
 function DecisionCard({
   decision,
   applied,
+  automatic,
+  canClear,
   onUse,
   onChooseRepo,
+  onClear,
+  onChange,
 }: {
   decision: Decision;
   applied: boolean;
+  automatic: boolean;
+  canClear: boolean;
   onUse: (decision: Decision, projectId: string, projectName: string) => void;
   onChooseRepo: (repo: LocalRepo) => void;
+  onClear: () => void;
+  onChange: () => void;
 }) {
   const detail = `${percent(decision.confidence)} confidence · ${decision.latencyMs} ms`;
   if (decision.kind === "local_repo" && decision.localRepo !== null) {
@@ -371,14 +381,28 @@ function DecisionCard({
       );
     }
   }
-  if (decision.kind === "project" && decision.confident && applied) {
+  if (decision.kind === "project" && applied) {
+    const selectedDetail = automatic
+      ? `Selected automatically · ${percent(decision.confidence)} confidence ≥ ${percent(decision.threshold)} threshold · ${decision.latencyMs} ms`
+      : decision.confidence >= decision.threshold
+        ? `Selected · ${percent(decision.confidence)} confidence ≥ ${percent(decision.threshold)} threshold · ${decision.latencyMs} ms`
+        : `Selected · ${percent(decision.confidence)} confidence below ${percent(decision.threshold)} threshold · ${decision.latencyMs} ms`;
     return (
       <BannerCard
         tone="success"
         icon={<Icon name="CircleCheck" className="size-4" />}
         title={`Project set to ${decision.projectName}`}
-        subtitle={detail}
-      />
+        subtitle={selectedDetail}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={onChange}>
+            Change project…
+          </Button>
+          <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={!canClear} onClick={onClear}>
+            Clear project
+          </Button>
+        </div>
+      </BannerCard>
     );
   }
   if (decision.kind === "project" && decision.confident) {
@@ -539,18 +563,24 @@ function RouterBanner() {
     return () => window.removeEventListener("focus", load);
   }, [isNewThread, rpc]);
 
-  // Remember the project the composer opened with, before any pick is applied.
+  // Initialize per-composer state once; the toggle defaults to the configured autoPick.
   useEffect(() => {
     if (!isNewThread) return;
-    const projectId = composer.selection?.projectId ?? null;
-    if (!entries.has(key)) {
-      entries.set(key, { ...EMPTY, enabled: loadedConfig?.autoPick ?? false, initialProject: projectId });
-      emit();
-      return;
-    }
+    if (entries.has(key)) return;
+    entries.set(key, { ...EMPTY, enabled: loadedConfig?.autoPick ?? false });
+    emit();
+  }, [isNewThread, key]);
+
+  // A manual change or clear in the composer picker ends the automatic pick's claim on it.
+  useEffect(() => {
+    if (!isNewThread) return;
     const current = entryOf(key);
-    if (current.initialProject === null && current.lastAuto === null && projectId !== null) {
-      patch(key, { initialProject: projectId });
+    const outcome = current.outcome;
+    if (!current.applied || outcome === null || outcome.status !== "ok") return;
+    const decision = outcome.decision;
+    if (decision.kind !== "project") return;
+    if ((composer.selection?.projectId ?? null) !== decision.projectId) {
+      patch(key, { applied: false, automatic: false, dismissed: true });
     }
   }, [isNewThread, key, composer.selection?.projectId]);
 
@@ -558,7 +588,16 @@ function RouterBanner() {
     (value: string) => {
       const current = entryOf(key);
       const seq = current.seq + 1;
-      patch(key, { seq, pendingText: value, settledText: null, outcome: null, applied: false, confirmRepo: null });
+      patch(key, {
+        seq,
+        pendingText: value,
+        settledText: null,
+        outcome: null,
+        applied: false,
+        automatic: false,
+        dismissed: false,
+        confirmRepo: null,
+      });
       const hostId = composerHostId(composer);
       const projectId = composer.selection?.projectId ?? null;
       // The RPC caps prompt text at 4000 characters; keep the full draft text as the settled key.
@@ -575,25 +614,16 @@ function RouterBanner() {
             return;
           }
           const decision = outcome.decision as Decision;
-          const latest = entryOf(key);
-          const selection = composer.selection?.projectId ?? null;
-          const personal = loadedConfig?.personalProjectId ?? null;
-          const decisionChanged = latest.lastAuto !== decision.projectId;
-          const ownsPicker = latest.lastAuto !== null && selection === latest.lastAuto;
-          const startsUnassigned = personal !== null && latest.initialProject === personal && selection === personal;
-          const alreadySelected = selection === decision.projectId;
-          if (
-            decision.kind === "project" &&
-            decision.confident &&
-            (alreadySelected || (decisionChanged && (selection === null || ownsPicker || startsUnassigned)))
-          ) {
+          if (decision.kind === "project" && decision.confident) {
+            const alreadySelected = (composer.selection?.projectId ?? null) === decision.projectId;
             // Switching the project remounts plugin surfaces; module state keeps the outcome.
-            const selected = alreadySelected || (await selectProject(composer, decision.projectId));
+            const selected = alreadySelected || (await selectProject(composer, decision.projectId, 2000));
             if (entryOf(key).seq !== seq) return;
             patch(key, {
-              ...(selected ? { lastAuto: decision.projectId } : {}),
               outcome: { status: "ok", decision },
               applied: selected,
+              automatic: true,
+              dismissed: false,
               settledText: value,
               pendingText: null,
             });
@@ -624,13 +654,21 @@ function RouterBanner() {
     if (text === "") {
       const current = entryOf(key);
       if (current.pendingText !== null || current.settledText !== null || current.outcome !== null) {
-        patch(key, { pendingText: null, settledText: null, outcome: null, applied: false, confirmRepo: null });
+        patch(key, {
+          pendingText: null,
+          settledText: null,
+          outcome: null,
+          applied: false,
+          automatic: false,
+          dismissed: false,
+          confirmRepo: null,
+        });
       }
       return;
     }
     const current = entryOf(key);
     if (current.pendingText === text || current.settledText === text) return;
-    patch(key, { pendingText: text, outcome: null, applied: false });
+    patch(key, { pendingText: text, outcome: null, applied: false, automatic: false, dismissed: false });
     const timer = setTimeout(() => route(text), 350);
     return () => clearTimeout(timer);
   }, [configured, entry.enabled, isNewThread, key, route, text]);
@@ -694,14 +732,29 @@ function RouterBanner() {
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
   const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
-    const next: Decision = { ...decision, kind: "project", localRepo: null, projectId, projectName, confident: true };
+    const next: Decision = { ...decision, kind: "project", localRepo: null, projectId, projectName };
     void selectProject(composer, projectId, 3000).then((selected) => {
       patch(key, {
-        ...(selected ? { lastAuto: projectId } : {}),
         applied: selected,
+        automatic: false,
+        dismissed: false,
         outcome: { status: "ok", decision: next },
       });
     });
+  };
+
+  const clearProject = () => {
+    const personal = loadedConfig?.personalProjectId ?? null;
+    if (personal === null) return;
+    void selectProject(composer, personal, 2000).then((cleared) => {
+      if (cleared) patch(key, { applied: false, automatic: false, dismissed: true });
+    });
+  };
+
+  // shortcut: bb's native project picker button, time to upgrade when the SDK can open the picker
+  const openProjectPicker = () => {
+    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
+    root?.querySelector<HTMLElement>('button[aria-label^="Project:"]')?.click();
   };
 
   const chooseLocalRepo = (repo: LocalRepo) => {
@@ -744,7 +797,6 @@ function RouterBanner() {
           projectId: result.projectId,
           projectName: result.projectName,
           localRepo: null,
-          confident: true,
         };
         void selectProject(composer, result.projectId, 8000).then((selected) => {
           const latest = entryOf(key);
@@ -752,7 +804,8 @@ function RouterBanner() {
           patch(key, {
             confirmRepo: null,
             applied: selected,
-            ...(selected ? { lastAuto: result.projectId } : {}),
+            automatic: false,
+            dismissed: false,
             outcome: { status: "ok", decision },
           });
         });
@@ -855,13 +908,19 @@ function RouterBanner() {
           </div>
         </BannerCard>
       );
+    } else if (entry.dismissed && outcome.decision.kind === "project") {
+      content = null;
     } else {
       content = (
         <DecisionCard
           decision={outcome.decision}
           applied={entry.applied}
+          automatic={entry.automatic}
+          canClear={loadedConfig?.personalProjectId != null}
           onUse={applyDecision}
           onChooseRepo={chooseLocalRepo}
+          onClear={clearProject}
+          onChange={openProjectPicker}
         />
       );
     }

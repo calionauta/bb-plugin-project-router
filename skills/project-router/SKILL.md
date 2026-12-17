@@ -5,7 +5,7 @@ description: Pick a new BB thread's project from its prompt with the configured 
 
 # Project Router
 
-The `project-router` plugin fills the New thread composer's project picker from the prompt when its folder-search toggle in the composer is on (or `autoPick` makes it start on).
+The `project-router` plugin fills the New thread composer's project picker from the prompt when its folder-search toggle in the composer is on (or `autoPick` makes it start on). At or above the threshold the pick is applied automatically and the card offers **Change project…** and **Clear project**.
 
 ## Commands
 
