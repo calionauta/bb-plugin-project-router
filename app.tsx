@@ -5,6 +5,7 @@ import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { PhaseRing } from "@/components/ui/phase-ring";
 import { TooltipContent, TooltipProvider, TooltipRoot, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
@@ -61,6 +62,9 @@ type PluginConfig = {
 type Entry = {
   enabled: boolean;
   userToggled: boolean;
+  phase: "waiting" | "requesting" | null;
+  phaseStartedAt: number;
+  phaseDurationMs: number;
   pendingText: string | null;
   settledText: string | null;
   outcome: Outcome | null;
@@ -74,6 +78,9 @@ type Entry = {
 const EMPTY: Entry = {
   enabled: false,
   userToggled: false,
+  phase: null,
+  phaseStartedAt: 0,
+  phaseDurationMs: 0,
   pendingText: null,
   settledText: null,
   outcome: null,
@@ -264,6 +271,8 @@ function BannerCard({
   );
 }
 
+const ROUTE_DEBOUNCE_MS = 350;
+
 function RouterToggle() {
   const composer = useComposer();
   const key = composer.key;
@@ -276,9 +285,13 @@ function RouterToggle() {
       ? "Project Router is loading its settings…"
       : !configured
         ? "Project Router isn't set up yet — add a decision model in settings"
-        : enabled
-          ? "Project Router is on: picks this thread's project from the prompt"
-          : "Project Router is off: click to pick this thread's project from the prompt";
+        : !enabled
+          ? "Project Router is off: click to pick this thread's project from the prompt"
+          : entry.phase === "waiting"
+            ? "Project Router will route this draft after you stop typing"
+            : entry.phase === "requesting"
+              ? "Asking the decision model for this thread's project…"
+              : "Project Router is on: picks this thread's project from the prompt";
   return (
     <TooltipProvider delayDuration={200}>
       <TooltipRoot>
@@ -290,8 +303,9 @@ function RouterToggle() {
               size="icon"
               aria-label={tooltip}
               aria-pressed={enabled}
+              aria-busy={enabled && entry.phase !== null}
               disabled={!configured}
-              className={cn("size-8 text-muted-foreground", enabled && "text-foreground")}
+              className={cn("relative size-8 text-muted-foreground", enabled && "text-foreground")}
               onClick={() => {
                 const next = !entryOf(key).enabled;
                 patch(
@@ -301,6 +315,9 @@ function RouterToggle() {
                     : {
                         enabled: false,
                         userToggled: true,
+                        phase: null,
+                        phaseStartedAt: 0,
+                        phaseDurationMs: 0,
                         pendingText: null,
                         settledText: null,
                         outcome: null,
@@ -312,6 +329,14 @@ function RouterToggle() {
                 );
               }}
             >
+              {enabled && entry.phase !== null ? (
+                <PhaseRing
+                  kind={entry.phase}
+                  startedAt={entry.phaseStartedAt}
+                  durationMs={entry.phaseDurationMs}
+                  className="text-primary"
+                />
+              ) : null}
               <Icon name="FolderSearch" className="size-4" />
             </Button>
           </span>
@@ -592,6 +617,9 @@ function RouterBanner() {
       const seq = current.seq + 1;
       patch(key, {
         seq,
+        phase: "requesting",
+        phaseStartedAt: Date.now(),
+        phaseDurationMs: 0,
         pendingText: value,
         settledText: null,
         outcome: null,
@@ -612,7 +640,7 @@ function RouterBanner() {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
           if (outcome.status === "error") {
-            patch(key, { outcome: outcome as Outcome, settledText: value, pendingText: null });
+            patch(key, { outcome: outcome as Outcome, settledText: value, pendingText: null, phase: null });
             return;
           }
           const decision = outcome.decision as Decision;
@@ -632,10 +660,11 @@ function RouterBanner() {
               dismissed: false,
               settledText: value,
               pendingText: null,
+              phase: null,
             });
             return;
           }
-          patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null });
+          patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null, phase: null });
         },
         (cause: unknown) => {
           const atAnswer = entryOf(key);
@@ -643,6 +672,7 @@ function RouterBanner() {
           patch(key, {
             settledText: value,
             pendingText: null,
+            phase: null,
             outcome: {
               status: "error",
               error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
@@ -661,6 +691,9 @@ function RouterBanner() {
       const current = entryOf(key);
       if (current.pendingText !== null || current.settledText !== null || current.outcome !== null) {
         patch(key, {
+          phase: null,
+          phaseStartedAt: 0,
+          phaseDurationMs: 0,
           pendingText: null,
           settledText: null,
           outcome: null,
@@ -674,8 +707,17 @@ function RouterBanner() {
     }
     const current = entryOf(key);
     if (current.pendingText === text || current.settledText === text) return;
-    patch(key, { pendingText: text, outcome: null, applied: false, automatic: false, dismissed: false });
-    const timer = setTimeout(() => route(text), 350);
+    patch(key, {
+      pendingText: text,
+      phase: "waiting",
+      phaseStartedAt: Date.now(),
+      phaseDurationMs: ROUTE_DEBOUNCE_MS,
+      outcome: null,
+      applied: false,
+      automatic: false,
+      dismissed: false,
+    });
+    const timer = setTimeout(() => route(text), ROUTE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [configured, entry.enabled, isNewThread, key, route, text]);
 
@@ -725,15 +767,26 @@ function RouterBanner() {
     const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
     const button = root?.querySelector<HTMLElement>(SUBMIT_SELECTOR) ?? null;
     if (button === null) return;
+    const previousTitle = button.title;
+    const previousCursor = button.style.cursor;
     if (holding) {
       button.setAttribute("aria-disabled", "true");
+      button.setAttribute("disabled", "");
       button.style.opacity = "0.45";
+      button.style.cursor = "not-allowed";
+      button.title =
+        entry.phase === "waiting"
+          ? "Waiting for a typing pause before Project Router asks the decision model — sending waits"
+          : "Asking the decision model which project fits — sending waits for the answer";
     }
     return () => {
       button.removeAttribute("aria-disabled");
+      button.removeAttribute("disabled");
       button.style.opacity = "";
+      button.style.cursor = previousCursor;
+      button.title = previousTitle;
     };
-  }, [holding]);
+  }, [entry.phase, holding]);
 
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
@@ -878,15 +931,20 @@ function RouterBanner() {
   } else if (entry.enabled) {
     const outcome = entry.outcome;
     if (entry.pendingText !== null) {
-      content = (
-        <BannerCard
-          icon={
-            <ActivityMotion motion="spin" icon="FolderSearch" iconClassName="size-4" />
-          }
-          title="Matching your prompt to a project…"
-          subtitle={holding ? "Sending waits until the picker is set" : undefined}
-        />
-      );
+      content =
+        entry.phase === "waiting" ? (
+          <BannerCard
+            icon={<Icon name="Clock" className="size-4" />}
+            title="Waiting for a typing pause…"
+            subtitle="Project Router checks this draft once you stop typing — sending waits until the picker is decided"
+          />
+        ) : (
+          <BannerCard
+            icon={<ActivityMotion motion="spin" icon="FolderSearch" iconClassName="size-4" />}
+            title="Asking the decision model which project fits…"
+            subtitle="Waiting for the answer — sending waits until the picker is set"
+          />
+        );
     } else if (outcome === null) {
       content = null;
     } else if (outcome.status === "error") {
