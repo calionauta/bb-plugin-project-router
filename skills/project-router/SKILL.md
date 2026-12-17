@@ -1,22 +1,24 @@
 ---
 name: project-router
-description: Dry-run which BB project a prompt belongs to using the configured decision model (TypeSafe System One). Use when the user asks where a task/prompt belongs, wants to test the Project Router configuration, or asks which project a thread would start in.
+description: Pick a new BB thread's project from its prompt with the configured System One decision model — dry-run, inspect the criteria the model sees, or test the endpoint.
 ---
 
 # Project Router
 
-The Project Router plugin picks a BB project from a prompt with the decision model configured in its settings (endpoint, model, key, confidence threshold, extra instructions).
+The `project-router` plugin fills the New thread composer's project picker from the prompt when its folder-search toggle in the composer is on (or `autoPick` makes it start on).
 
-## Command
+## Commands
 
-| Command | Effect |
-| --- | --- |
-| `bb project-router route "<prompt>"` | Ask the decision model and print the pick, confidence, threshold verdict and all probabilities. |
-| `bb project-router route --json "<prompt>"` | The same decision as JSON. |
+- `bb project-router route "<prompt>" [--json]` — dry-run the decision; changes nothing. Prints pick, confidence vs threshold, all probabilities and latency.
+- `bb project-router catalog [--json]` — the project options and descriptions the model sees (README summary, recent thread titles, paths, git remotes).
+- `bb project-router check` — probe the configured endpoint, model and API key; prints latency or a typed error.
 
-The command is a dry run: it validates the endpoint, key, project list and confidence, and changes nothing.
+## Settings
 
-## Reading a decision
+`bb plugin config project-router` lists them; set with `bb plugin config project-router set <key> <value>`:
 
-- `sets the picker` means confidence reached the configured threshold; the New thread composer applies that project automatically when its Project Router toggle is on (or `autoPick` is enabled), and the composer started without a project or still holds the pick the plugin set.
-- `NOT set: shown for the user to apply` means confidence is below the threshold; the composer banner shows the top two alternatives and a **Use <project>** button instead of changing the picker.
+- `baseUrl` (`{baseUrl}/systemone` System One endpoint), `model`, `apiKey` (secret)
+- `threshold` (confidence that sets the picker automatically, default 0.8)
+- `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `projectInstructions`
+
+Settings → Project Router shows the same plus a **Decision model status** section with **Test decision model**.

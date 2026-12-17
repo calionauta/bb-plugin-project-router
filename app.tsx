@@ -1,181 +1,409 @@
-import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { definePluginApp, useComposer, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Decision } from "./lib/decision.ts";
-import type { rpcContract } from "./server.ts";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { definePluginApp, useBbNavigate, useComposer, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "./server";
+import { ActivityMotion } from "@/components/ui/activity-motion";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { TooltipContent, TooltipProvider, TooltipRoot, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
-type PluginConfig = { autoPick: boolean; personalProjectId: string | null };
+type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
+
+type ErrorKind = "setup" | "auth" | "quota" | "timeout" | "network" | "endpoint" | "server" | "response" | "unknown";
+type RouteError = { kind: ErrorKind; message: string };
+type Decision = {
+  projectId: string;
+  projectName: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { projectId: string; name: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+type Outcome = { status: "ok"; decision: Decision } | { status: "error"; error: RouteError };
+type PluginConfig = {
+  autoPick: boolean;
+  holdSend: boolean;
+  threshold: number;
+  personalProjectId: string | null;
+  configured: boolean;
+  health: { state: "unknown" | "ok" | "error"; checkedAt: number | null; error: RouteError | null };
+  baseUrl: string;
+  model: string;
+};
 
 type Entry = {
   enabled: boolean;
-  /** The user pressed the toggle, so the autoPick setting no longer decides `enabled`. */
   userToggled: boolean;
-  status: "idle" | "pending" | "error" | "done";
-  result: Decision | null;
+  pendingText: string | null;
+  settledText: string | null;
+  outcome: Outcome | null;
   applied: boolean;
-  error: string | null;
-  /** Last prompt text a route was requested for. */
-  lastText: string;
-  /** Last project this plugin put in the picker. */
   lastAuto: string | null;
-  /** The composer's project before this plugin touched it. */
   initialProject: string | null;
-  /** Increments per request so a stale answer is dropped. */
   seq: number;
 };
 
 const EMPTY: Entry = {
   enabled: false,
   userToggled: false,
-  status: "idle",
-  result: null,
+  pendingText: null,
+  settledText: null,
+  outcome: null,
   applied: false,
-  error: null,
-  lastText: "",
   lastAuto: null,
   initialProject: null,
   seq: 0,
 };
 
-// Composer state lives outside React: switching the project remounts plugin surfaces.
 const entries = new Map<string, Entry>();
 const listeners = new Set<() => void>();
-let pluginConfig: PluginConfig | null = null;
-let configLoading = false;
+let loadedConfig: PluginConfig | null = null;
+let configRequest: Promise<void> | null = null;
 
 function emit() {
-  for (const listener of listeners) listener();
+  for (const listener of [...listeners]) listener();
 }
+
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
+
+function useLiveEntry(key: string): Entry {
+  return useSyncExternalStore(subscribe, () => entries.get(key) ?? EMPTY, () => EMPTY);
+}
+
+function useConfig(): PluginConfig | null {
+  return useSyncExternalStore(subscribe, () => loadedConfig, () => null);
+}
+
 function entryOf(key: string): Entry {
   return entries.get(key) ?? EMPTY;
 }
+
 function patch(key: string, next: Partial<Entry>) {
   entries.set(key, { ...entryOf(key), ...next });
   emit();
 }
 
-function loadConfig(rpc: ReturnType<typeof useRpc<typeof rpcContract>>) {
-  if (pluginConfig !== null || configLoading) return;
-  configLoading = true;
-  rpc.call("config", {}).then(
-    (config) => {
-      pluginConfig = { autoPick: config.autoPick, personalProjectId: config.personalProjectId };
-      for (const [key, entry] of entries) {
-        if (!entry.userToggled) entries.set(key, { ...entry, enabled: config.autoPick });
-      }
-      emit();
-    },
-    () => {
-      configLoading = false;
-    },
+function refreshConfig(rpc: Rpc) {
+  if (configRequest !== null) return;
+  configRequest = rpc
+    .call("config", {})
+    .then(
+      (next) => {
+        loadedConfig = next as PluginConfig;
+        for (const [key, entry] of entries) {
+          if (!entry.userToggled) entries.set(key, { ...entry, enabled: next.autoPick });
+        }
+        emit();
+      },
+      () => {},
+    )
+    .finally(() => {
+      configRequest = null;
+    });
+}
+
+function errorCopy(error: RouteError): { title: string; hint: string } {
+  switch (error.kind) {
+    case "auth":
+      return {
+        title: "The decision endpoint rejected the API key",
+        hint: "Update the Decision API key in Settings → Project Router.",
+      };
+    case "quota":
+      return {
+        title: "The decision model has no quota left",
+        hint: "Top up the account or switch keys, then press Retry.",
+      };
+    case "timeout":
+      return { title: "The decision model didn't answer in time", hint: "Retry; the endpoint may be busy." };
+    case "network":
+      return { title: "Couldn't reach the decision endpoint", hint: "Check the base URL and that the gateway is running." };
+    case "setup":
+      return { title: "Project Router needs setup", hint: "Add the decision model in Settings → Project Router." };
+    case "endpoint":
+      return { title: "The decision endpoint refused the request", hint: "Check the base URL and model id in Settings." };
+    case "server":
+      return { title: "The decision endpoint failed", hint: "Retry in a moment." };
+    case "response":
+      return {
+        title: "The decision answer wasn't readable",
+        hint: "Check that the endpoint speaks System One and the model id exists.",
+      };
+    default:
+      return { title: "Project Router failed", hint: "Retry, or check the settings." };
+  }
+}
+
+function percent(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+function ageLabel(at: number | null): string {
+  if (at === null) return "never";
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (seconds < 10) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} h ago`;
+  return new Date(at).toLocaleDateString();
+}
+
+const SUBMIT_SELECTOR = 'button[type="submit"][data-promptbox-submit-action]';
+const EDITOR_SELECTOR = "[data-promptbox-editor-content]";
+const TYPEAHEAD_SELECTOR = "[data-promptbox-typeahead-menu]";
+
+/** Row shell shared by every banner state: leading glyph, copy, trailing actions. */
+function BannerCard({
+  icon,
+  tone = "neutral",
+  title,
+  subtitle,
+  children,
+}: {
+  icon: React.ReactNode;
+  tone?: "neutral" | "success" | "warning" | "error";
+  title: React.ReactNode;
+  subtitle?: React.ReactNode;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div
+      className={cn(
+        "mb-2 flex items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-sm shadow-sm",
+        tone === "error" ? "border-destructive/40" : "border-border/80",
+      )}
+    >
+      <div
+        className={cn(
+          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full",
+          tone === "success" && "bg-primary/10 text-primary",
+          tone === "warning" && "bg-muted text-muted-foreground",
+          tone === "error" && "bg-destructive/10 text-destructive",
+          tone === "neutral" && "bg-muted text-muted-foreground",
+        )}
+      >
+        {icon}
+      </div>
+      <div className="min-w-0 flex-1 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 leading-5">
+          <span className="font-medium text-foreground">{title}</span>
+          {subtitle === undefined ? null : <span className="text-xs text-muted-foreground">{subtitle}</span>}
+        </div>
+        {children}
+      </div>
+    </div>
   );
-}
-
-function applyResult(key: string, composer: ReturnType<typeof useComposer>, result: Decision) {
-  patch(key, { applied: true, lastAuto: result.projectId });
-  void composer.setSelection({ projectId: result.projectId }).catch(() => {});
-}
-
-function useEntry(key: string): Entry {
-  return useSyncExternalStore(subscribe, () => entryOf(key), () => EMPTY);
 }
 
 function RouterToggle() {
   const composer = useComposer();
   const key = composer.key;
-  const entry = useEntry(key);
-  const label = entry.enabled
-    ? "Project Router is on: picks this thread's project from the prompt"
-    : "Project Router is off: click to pick this thread's project from the prompt";
+  const entry = useLiveEntry(key);
+  const config = useConfig();
+  const configured = config?.configured === true;
+  const enabled = configured && entry.enabled;
+  const tooltip =
+    config === null
+      ? "Project Router"
+      : !configured
+        ? "Project Router isn't set up yet — add a decision model in settings"
+        : enabled
+          ? "Project Router is on: picks this thread's project from the prompt"
+          : "Project Router is off: click to pick this thread's project from the prompt";
   return (
-    <TooltipProvider delayDuration={250}>
+    <TooltipProvider delayDuration={200}>
       <TooltipRoot>
         <TooltipTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={label}
-            aria-pressed={entry.enabled}
-            className={cn("size-8 text-muted-foreground", entry.enabled && "text-foreground")}
-            onClick={() => {
-              const next = !entryOf(key).enabled;
-              patch(key, {
-                enabled: next,
-                userToggled: true,
-                ...(next ? {} : { status: "idle", result: null, error: null, lastText: "", applied: false }),
-              });
-            }}
-          >
-            <Icon name="FolderSearch" className="size-4" />
-          </Button>
+          <span className="inline-flex" tabIndex={-1}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={tooltip}
+              aria-pressed={enabled}
+              disabled={!configured}
+              className={cn("size-8 text-muted-foreground", enabled && "text-foreground")}
+              onClick={() => {
+                const next = !entryOf(key).enabled;
+                patch(
+                  key,
+                  next
+                    ? { enabled: true, userToggled: true }
+                    : {
+                        enabled: false,
+                        userToggled: true,
+                        pendingText: null,
+                        settledText: null,
+                        outcome: null,
+                        applied: false,
+                      },
+                );
+              }}
+            >
+              <Icon name="FolderSearch" className="size-4" />
+            </Button>
+          </span>
         </TooltipTrigger>
-        <TooltipContent side="top">{label}</TooltipContent>
+        <TooltipContent side="top">{tooltip}</TooltipContent>
       </TooltipRoot>
     </TooltipProvider>
+  );
+}
+
+function DecisionCard({
+  decision,
+  applied,
+  onUse,
+}: {
+  decision: Decision;
+  applied: boolean;
+  onUse: (decision: Decision, projectId: string, projectName: string) => void;
+}) {
+  const detail = `${percent(decision.confidence)} confidence · ${decision.latencyMs} ms`;
+  if (decision.confident && applied) {
+    return (
+      <BannerCard
+        tone="success"
+        icon={<Icon name="CircleCheck" className="size-4" />}
+        title={`Project set to ${decision.projectName}`}
+        subtitle={detail}
+      />
+    );
+  }
+  if (decision.confident) {
+    return (
+      <BannerCard
+        tone="neutral"
+        icon={<Icon name="FolderSearch" className="size-4" />}
+        title={`Looks like ${decision.projectName}`}
+        subtitle={`${detail} · picker unchanged`}
+      >
+        <Button type="button" size="sm" className="h-7 px-2.5 text-xs" onClick={() => onUse(decision, decision.projectId, decision.projectName)}>
+          Use {decision.projectName}
+        </Button>
+      </BannerCard>
+    );
+  }
+  const top = decision.probabilities.filter((entry) => entry.probability > 0).slice(0, 2);
+  return (
+    <BannerCard
+      tone="warning"
+      icon={<Icon name="CircleQuestion" className="size-4" />}
+      title="Not sure which project"
+      subtitle={`${percent(decision.confidence)} is below your ${percent(decision.threshold)} threshold`}
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        {top.map((option, index) => (
+          <Button
+            key={option.projectId}
+            type="button"
+            size="sm"
+            variant={index === 0 ? "outline" : "ghost"}
+            className="h-7 max-w-[260px] gap-1.5 px-2.5 text-xs"
+            onClick={() => onUse(decision, option.projectId, option.name)}
+          >
+            <span className="truncate">Use {option.name}</span>
+            <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
+              {percent(option.probability)}
+            </Badge>
+          </Button>
+        ))}
+      </div>
+    </BannerCard>
   );
 }
 
 function RouterBanner() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
-  const key = composer.key;
-  const entry = useEntry(key);
-  const isNewThread = composer.scope.kind === "new-thread";
-  const text = composer.text.trim();
-  const selectedProject = composer.selection?.projectId ?? null;
+  const navigate = useBbNavigate();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const holdRef = useRef(false);
 
+  const key = composer.key;
+  const entry = useLiveEntry(key);
+  const config = useConfig();
+  const scope = composer.scope;
+  const isNewThread = scope.kind === "new-thread";
+  const text = composer.text.trim();
+  const configured = config?.configured === true;
+
+  // Read config once on mount and again whenever the window regains focus (settings may have changed).
   useEffect(() => {
     if (!isNewThread) return;
-    loadConfig(rpc);
+    const load = () => refreshConfig(rpc);
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
+  }, [isNewThread, rpc]);
+
+  // Remember the project the composer opened with, before any pick is applied.
+  useEffect(() => {
+    if (!isNewThread) return;
+    const projectId = composer.selection?.projectId ?? null;
     if (!entries.has(key)) {
-      entries.set(key, { ...EMPTY, enabled: pluginConfig?.autoPick ?? false, initialProject: selectedProject });
+      entries.set(key, { ...EMPTY, enabled: loadedConfig?.autoPick ?? false, initialProject: projectId });
       emit();
       return;
     }
     const current = entryOf(key);
-    if (current.initialProject === null && current.lastAuto === null && selectedProject !== null) {
-      patch(key, { initialProject: selectedProject });
+    if (current.initialProject === null && current.lastAuto === null && projectId !== null) {
+      patch(key, { initialProject: projectId });
     }
-  }, [isNewThread, key, rpc, selectedProject]);
+  }, [isNewThread, key, composer.selection?.projectId]);
 
   const route = useCallback(
     (value: string) => {
-      const seq = entryOf(key).seq + 1;
-      patch(key, { status: "pending", error: null, lastText: value, seq });
+      const current = entryOf(key);
+      const seq = current.seq + 1;
+      patch(key, { seq, pendingText: value, settledText: null, outcome: null, applied: false });
       void rpc.call("route", { text: value }).then(
-        (result) => {
-          const current = entryOf(key);
-          if (current.seq !== seq) return;
-          const selection = composer.selection?.projectId ?? null;
-          const personal = pluginConfig?.personalProjectId ?? null;
-          const decisionChanged = current.lastAuto !== result.projectId;
-          const ownsPicker = current.lastAuto !== null && selection === current.lastAuto;
-          const startsUnassigned = personal !== null && current.initialProject === personal && selection === personal;
-          const canApply = decisionChanged && (selection === null || ownsPicker || startsUnassigned);
-          if (result.confident && canApply) {
-            entries.set(key, { ...current, result, status: "done", applied: true, lastAuto: result.projectId });
-            emit();
-            void composer.setSelection({ projectId: result.projectId }).catch(() => {});
+        async (outcome) => {
+          if (entryOf(key).seq !== seq) return;
+          if (outcome.status === "error") {
+            patch(key, { outcome: outcome as Outcome, settledText: value, pendingText: null });
             return;
           }
-          patch(key, { result, status: "done", applied: false });
+          const decision = outcome.decision as Decision;
+          const latest = entryOf(key);
+          const selection = composer.selection?.projectId ?? null;
+          const personal = loadedConfig?.personalProjectId ?? null;
+          const decisionChanged = latest.lastAuto !== decision.projectId;
+          const ownsPicker = latest.lastAuto !== null && selection === latest.lastAuto;
+          const startsUnassigned = personal !== null && latest.initialProject === personal && selection === personal;
+          if (decision.confident && decisionChanged && (selection === null || ownsPicker || startsUnassigned)) {
+            entries.set(key, { ...latest, lastAuto: decision.projectId });
+            try {
+              // Switching the project remounts plugin surfaces; module state keeps the outcome.
+              await composer.setSelection({ projectId: decision.projectId });
+            } catch {
+              // Keep it as a suggestion if the picker could not be changed.
+            }
+            if (entryOf(key).seq !== seq) return;
+            patch(key, { outcome: { status: "ok", decision }, applied: true, settledText: value, pendingText: null });
+            return;
+          }
+          patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null });
         },
         (cause: unknown) => {
           if (entryOf(key).seq !== seq) return;
           patch(key, {
-            status: "error",
-            error: cause instanceof Error ? cause.message : String(cause),
-            applied: false,
+            settledText: value,
+            pendingText: null,
+            outcome: {
+              status: "error",
+              error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
+            },
           });
         },
       );
@@ -183,65 +411,304 @@ function RouterBanner() {
     [composer, key, rpc],
   );
 
+  // Debounce typing into one decision request per settled prompt.
   useEffect(() => {
-    if (!entry.enabled || !isNewThread) return;
+    if (!isNewThread || !configured || !entry.enabled) return;
     if (text === "") {
       const current = entryOf(key);
-      if (current.lastText !== "" || current.status !== "idle" || current.result !== null || current.error !== null) {
-        patch(key, { status: "idle", result: null, error: null, lastText: "", applied: false });
+      if (current.pendingText !== null || current.settledText !== null || current.outcome !== null) {
+        patch(key, { pendingText: null, settledText: null, outcome: null, applied: false });
       }
       return;
     }
-    if (entryOf(key).lastText === text) return;
-    const timer = setTimeout(() => route(text), 600);
+    const current = entryOf(key);
+    if (current.pendingText === text || current.settledText === text) return;
+    patch(key, { pendingText: text, outcome: null, applied: false });
+    const timer = setTimeout(() => route(text), 350);
     return () => clearTimeout(timer);
-  }, [entry.enabled, isNewThread, text, key, route]);
+  }, [configured, entry.enabled, isNewThread, key, route, text]);
 
-  if (!isNewThread || !entry.enabled) return null;
+  const holding =
+    configured && isNewThread && entry.enabled && (config?.holdSend ?? true) && text !== "" && (entry.pendingText !== null || entry.settledText !== text);
 
-  const result = entry.result;
-  const pct = result === null ? 0 : Math.round(result.confidence * 100);
-  const top =
-    result === null
-      ? ""
-      : result.probabilities
-          .slice(0, 2)
-          .map((p) => `${p.name} ${Math.round(p.probability * 100)}%`)
-          .join(" · ");
+  // The SDK cannot hold a composer's send; block Enter and clicks while the decision for this text is in flight.
+  // shortcut: bb's composer DOM selectors, time to upgrade when the SDK grows a send guard
+  holdRef.current = holding;
+  useEffect(() => {
+    if (!isNewThread) return;
+    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
+    if (root === null) return;
+    const block = (event: Event) => {
+      if (!holdRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    const onSubmitKey = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" || event.shiftKey) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!(event.target instanceof Element) || event.target.closest(EDITOR_SELECTOR) === null) return;
+      if (document.querySelector(TYPEAHEAD_SELECTOR) !== null) return;
+      if (window.matchMedia("(pointer: coarse)").matches) return;
+      block(event);
+    };
+    const onButton = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest(SUBMIT_SELECTOR) !== null) block(event);
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (event.pointerType === "touch") onButton(event);
+    };
+    root.addEventListener("keydown", onSubmitKey, true);
+    root.addEventListener("submit", block, true);
+    root.addEventListener("click", onButton, true);
+    root.addEventListener("pointerup", onPointerUp, true);
+    return () => {
+      root.removeEventListener("keydown", onSubmitKey, true);
+      root.removeEventListener("submit", block, true);
+      root.removeEventListener("click", onButton, true);
+      root.removeEventListener("pointerup", onPointerUp, true);
+    };
+  }, [isNewThread]);
 
-  return (
-    <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground">
-      {entry.status === "pending" ? <span>Project Router: asking the decision model…</span> : null}
-      {entry.status === "error" ? (
-        <span className="text-destructive">Project Router: {entry.error}</span>
-      ) : null}
-      {entry.status === "done" && result !== null ? (
-        <>
-          {result.confident ? (
-            <span>
-              Project Router {entry.applied ? "picked" : "suggests"}{" "}
-              <strong className="font-medium text-foreground">{result.projectName}</strong> · confidence {pct}% ·{" "}
-              {result.latencyMs} ms
-            </span>
-          ) : (
-            <span>
-              Project Router is not sure (<strong className="font-medium text-foreground">{pct}%</strong> below{" "}
-              {Math.round(result.threshold * 100)}%): {top}
-            </span>
-          )}
-          {!entry.applied ? (
+  // Dim the send button while the draft's project is still being decided.
+  useEffect(() => {
+    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
+    const button = root?.querySelector<HTMLElement>(SUBMIT_SELECTOR) ?? null;
+    if (button === null) return;
+    if (holding) {
+      button.setAttribute("aria-disabled", "true");
+      button.style.opacity = "0.45";
+    }
+    return () => {
+      button.removeAttribute("aria-disabled");
+      button.style.opacity = "";
+    };
+  }, [holding]);
+
+  if (!isNewThread || config === null) return <div ref={rootRef} />;
+
+  const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
+    patch(key, { applied: true, lastAuto: projectId, outcome: { status: "ok", decision: { ...decision, projectId, projectName, confident: true } } });
+    void composer.setSelection({ projectId }).catch(() => {});
+  };
+
+  let content: React.ReactNode = null;
+
+  if (!configured) {
+    if (config.autoPick || text !== "") {
+      content = (
+        <BannerCard
+          icon={<Icon name="FolderSearch" className="size-4" />}
+          title="Project Router isn't set up yet"
+          subtitle="Add a System One decision model (endpoint, model and API key) to pick the project from your prompt."
+        >
+          <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => navigate.experimental_toSettings()}>
+            <Icon name="Settings" className="size-3.5" />
+            Open settings
+          </Button>
+        </BannerCard>
+      );
+    }
+  } else if (entry.enabled) {
+    const outcome = entry.outcome;
+    if (entry.pendingText !== null) {
+      content = (
+        <BannerCard
+          icon={
+            <ActivityMotion motion="spin" icon="FolderSearch" iconClassName="size-4" />
+          }
+          title="Matching your prompt to a project…"
+          subtitle={holding ? "Sending waits until the picker is set" : undefined}
+        />
+      );
+    } else if (outcome === null) {
+      content = null;
+    } else if (outcome.status === "error") {
+      const copy = errorCopy(outcome.error);
+      content = (
+        <BannerCard
+          tone="error"
+          icon={<Icon name="AlertCircle" className="size-4" />}
+          title={copy.title}
+          subtitle={copy.hint}
+        >
+          <p className="text-xs text-muted-foreground">{outcome.error.message}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
-              variant="outline"
               size="sm"
-              className="h-6 px-2 text-xs"
-              onClick={() => applyResult(key, composer, result)}
+              variant="outline"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => {
+                if (text !== "") route(text);
+              }}
             >
-              Use {result.projectName}
+              <Icon name="ArrowReloadHorizontal" className="size-3.5" />
+              Retry
             </Button>
-          ) : null}
-        </>
+            {outcome.error.kind === "auth" ||
+            outcome.error.kind === "setup" ||
+            outcome.error.kind === "endpoint" ||
+            outcome.error.kind === "response" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => navigate.experimental_toSettings()}
+              >
+                <Icon name="Settings" className="size-3.5" />
+                Open settings
+              </Button>
+            ) : null}
+          </div>
+        </BannerCard>
+      );
+    } else {
+      content = <DecisionCard decision={outcome.decision} applied={entry.applied} onUse={applyDecision} />;
+    }
+  }
+
+  return <div ref={rootRef}>{content}</div>;
+}
+
+function SettingsStatus() {
+  const rpc = useRpc<typeof rpcContract>();
+  const settings = useSettings();
+  const [config, setConfig] = useState<PluginConfig | null>(null);
+  const [probe, setProbe] = useState<
+    { state: "idle" } | { state: "running" } | { state: "done"; ok: boolean; latencyMs: number | null; error: RouteError | null }
+  >({ state: "idle" });
+
+  const load = useCallback(() => {
+    void rpc.call("config", {}).then(
+      (next) => setConfig(next as PluginConfig),
+      () => {},
+    );
+  }, [rpc]);
+
+  useEffect(() => {
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
+  }, [load]);
+
+  const runCheck = () => {
+    setProbe({ state: "running" });
+    void rpc.call("check", {}).then(
+      (result) => {
+        setProbe({ state: "done", ok: result.ok, latencyMs: result.latencyMs, error: result.error as RouteError | null });
+        load();
+      },
+      (cause: unknown) => {
+        setProbe({
+          state: "done",
+          ok: false,
+          latencyMs: null,
+          error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
+        });
+        load();
+      },
+    );
+  };
+
+  const values = settings.values ?? {};
+  const failingError =
+    probe.state === "done" && !probe.ok
+      ? probe.error
+      : config?.health.state === "error" && config.health.error !== null && probe.state === "idle"
+        ? config.health.error
+        : null;
+
+  return (
+    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium">Connection</span>
+            {config === null ? null : !config.configured ? (
+              <Badge variant="outline">Not set up</Badge>
+            ) : config.health.state === "error" ? (
+              <Badge variant="destructive" className="gap-1">
+                <Icon name="AlertCircle" className="size-3" />
+                Failing
+              </Badge>
+            ) : config.health.state === "ok" ? (
+              <Badge variant="secondary" className="gap-1">
+                <Icon name="CircleCheck" className="size-3" />
+                Connected
+              </Badge>
+            ) : (
+              <Badge variant="outline">Not tested yet</Badge>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {config === null
+              ? "Reading the plugin configuration…"
+              : !config.configured
+                ? "Set the Decision API key below to start picking projects from prompts."
+                : config.health.state === "ok"
+                  ? `Last answer ${ageLabel(config.health.checkedAt)}.`
+                  : config.health.state === "error"
+                    ? `Last attempt failed ${ageLabel(config.health.checkedAt)}.`
+                    : "Press Test decision model to check the endpoint, model and key."}
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={runCheck}
+          disabled={probe.state === "running" || config === null}
+        >
+          {probe.state === "running" ? (
+            <ActivityMotion motion="spin" icon="Spinner" iconClassName="size-3.5" />
+          ) : (
+            <Icon name="ArrowReloadHorizontal" className="size-3.5" />
+          )}
+          Test decision model
+        </Button>
+      </div>
+
+      {config === null ? null : (
+        <dl className="grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2">
+          {[
+            ["Endpoint", config.baseUrl || "not set"],
+            ["Model", config.model || "not set"],
+            ["API key", config.configured ? "set" : "not set"],
+            ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
+            ["Hold send while deciding", config.holdSend ? "on" : "off"],
+            [
+              "Threshold",
+              `≥ ${percent(config.threshold)} sets the picker (now ${String(values.threshold ?? config.threshold)})`,
+            ],
+          ].map(([label, value]) => (
+            <div key={label} className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="truncate font-mono text-[11px] text-foreground" title={value}>
+                {value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+
+      {probe.state === "done" && probe.ok ? (
+        <div className="flex items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-xs text-foreground">
+          <Icon name="CircleCheck" className="size-4 text-primary" />
+          Decision model answered in {probe.latencyMs} ms.
+        </div>
       ) : null}
+
+      {failingError === null ? null : (
+        <div className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-destructive">
+            <Icon name="AlertCircle" className="size-4" />
+            {errorCopy(failingError).title}
+          </div>
+          <p className="text-xs text-muted-foreground">{errorCopy(failingError).hint}</p>
+          <p className="font-mono text-[11px] text-muted-foreground">{failingError.message}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -251,6 +718,12 @@ export default definePluginApp((app) => {
     id: "project-router",
     scopes: ["new-thread"],
     actions: [{ id: "toggle", component: RouterToggle }],
-    banners: [{ id: "pick", component: RouterBanner }],
+    banners: [{ id: "pick", chrome: "bare", component: RouterBanner }],
+  });
+  app.slots.settingsSection({
+    id: "status",
+    title: "Decision model status",
+    description: "Checks the endpoint, model and API key used to pick a project from the prompt.",
+    component: SettingsStatus,
   });
 });

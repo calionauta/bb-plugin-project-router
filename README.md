@@ -1,32 +1,48 @@
 # Project Router
 
-A small BB plugin that asks a decision model which project a new thread's prompt belongs to, and fills the New thread composer's project picker for you.
+A small BB plugin that asks a configurable TypeSafe System One decision model which project a new thread's prompt belongs to, and fills the New thread composer's project picker for you.
+
+## What the model sees
+
+Each project becomes one choice criterion built from cached project signals (rebuilt at most every 10 minutes):
+
+- project name, default source folder path and git remote;
+- the first ~260 readable characters of its `README.md` (markdown, badges, links and code blocks stripped);
+- the titles of its 5 most recently updated threads;
+- `Personal` is described as "no project fits the prompt" when `includePersonal` is on.
+
+`bb project-router catalog` prints exactly what the model is given, so you can tune the signal.
 
 ## Settings
 
-Settings → Installed plugins → Project Router, or `bb plugin config project-router set <key> <value>`:
+Settings → Project Router, or `bb plugin config project-router set <key> <value>`:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `baseUrl` | `http://100.67.23.55:3000/typesafe/v1` | Any endpoint that speaks TypeSafe's System One API; the plugin POSTs to `{baseUrl}/systemone`. |
 | `model` | `jev-latest` | Decision model id. |
 | `apiKey` | — | Bearer key (stored as a secret). |
-| `threshold` | `0.8` | Confidence needed to set the project picker automatically; below it the pick is shown with a **Use …** button. |
+| `threshold` | `0.8` | Confidence needed to set the project picker automatically; below it the top two picks are offered as **Use …** buttons. |
 | `autoPick` | `false` | The composer's toggle starts on, so routing runs without clicking the folder-search icon. |
+| `holdSend` | `true` | While the draft's project is being decided (~1 s), Enter and the send button wait and the send button dims. |
 | `includePersonal` | `true` | Offer “Personal” (Don't work in a project) as a choice. |
 | `projectInstructions` | `""` | Extra sentence appended to the routing instructions. |
 
+The plugin settings page also shows a **Decision model status** section: Connected / Failing / Not set up / Not tested yet, last attempt age, the effective endpoint, model, threshold and switches, and a **Test decision model** button that probes the endpoint and reports latency or a typed error (`auth`, `quota`, `timeout`, `network`, `endpoint`, `server`, `response`, `setup`).
+
 ## Use
 
-- **Toggle**: the folder-search icon in the New thread composer's action row (English tooltip says whether it is on or off). With `autoPick` on, it starts on.
-- **As you type**: after a pause the banner shows the pick and confidence. A confident pick sets the project picker — when the composer started without a project (Personal) or the picker still holds the previous pick this plugin set. A project you chose yourself is never overwritten: the banner says **suggests** and offers **Use <project>**.
-- **Low confidence**: the banner lists the top two alternatives and a **Use <project>** button; the picker stays untouched until you click.
+- **Toggle**: the folder-search icon in the New thread composer's action row (English tooltip says whether it is on or off; disabled with an explanation when the decision model is not set up). With `autoPick` on, it starts on.
+- **As you type**: the card above the composer says *Matching your prompt to a project…*, then either *Project set to <project>* (with confidence and latency), *Looks like <project>* + **Use <project>** when you already picked a project (never overwritten), or *Not sure which project* with the top two options as **Use …** buttons with percentage badges.
+- **Failures**: the card explains what broke in plain words (e.g. *The decision endpoint rejected the API key*) with a hint, the technical message, **Retry** and, when it helps, **Open settings**.
+- **Not set up**: a setup card links straight to the plugin settings page.
 
 ## Validate
 
 ```sh
-bb project-router route "fix parse_duration in the gogogo endpoint"
+bb project-router route "fix parse_duration in the gogogo endpoint"   # dry run, changes nothing
 bb project-router route --json "write release notes"
+bb project-router catalog                                            # what the model is shown
+bb project-router check                                              # probe endpoint + key
+bb project-router catalog --json | jq -r '.[] | "\(.label): \(.description[0:90])"'
 ```
-
-Dry run: prints pick, confidence vs threshold, all probabilities and latency; changes nothing.

@@ -10,6 +10,14 @@ export interface ProjectInfo {
   sources: readonly { path: string; isDefault: boolean }[];
 }
 
+/** Signals about what a project is, read once and cached by the server. */
+export interface ProjectProfile {
+  /** README.md text, or null when the project has none. */
+  readme?: string | null;
+  /** Most recent thread titles, newest first. */
+  threads?: readonly string[];
+}
+
 export interface ProjectOption {
   label: string;
   project: ProjectInfo;
@@ -21,8 +29,48 @@ export function personalProjectId(projects: readonly ProjectInfo[]): string | nu
   return projects.find((project) => project.kind === "personal")?.id ?? null;
 }
 
+/** First readable prose of a README: no badges, images, HTML, links-as-urls or heading marks. */
+export function readmeSummary(text: string, max = 260): string {
+  const clean = text
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/^[\s>]*#{1,6}\s*/gm, "")
+    .replace(/[*_`~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[,.;:\s]+$/, "")}…`;
+}
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
+}
+
+function projectDescription(project: ProjectInfo, profile: ProjectProfile | undefined, path: string | undefined): string {
+  if (project.kind === "personal") {
+    return "No project fits the prompt; start a thread that does not work in a project.";
+  }
+  const parts: string[] = [`Project ${project.name}.`];
+  const about = profile?.readme ? readmeSummary(profile.readme) : "";
+  if (about !== "") parts.push(`About: ${clip(about, 240)}`);
+  const threads = (profile?.threads ?? []).filter((title) => title.trim() !== "").slice(0, 5);
+  if (threads.length > 0) parts.push(`Recent threads: ${threads.map((title) => clip(title, 60)).join("; ")}.`);
+  if (path !== undefined) parts.push(`Files at ${path}.`);
+  if (project.gitRemoteUrl !== null) parts.push(`Git remote ${project.gitRemoteUrl}.`);
+  return clip(parts.join(" "), 700);
+}
+
 /** One choice option per project; duplicate names get a numeric suffix so labels stay unique. */
-export function projectOptions(projects: readonly ProjectInfo[]): ProjectOption[] {
+export function projectOptions(
+  projects: readonly ProjectInfo[],
+  profiles: ReadonlyMap<string, ProjectProfile> = new Map(),
+): ProjectOption[] {
   const seen = new Map<string, number>();
   return projects.map((project) => {
     const base = project.name.trim() || project.id;
@@ -30,16 +78,7 @@ export function projectOptions(projects: readonly ProjectInfo[]): ProjectOption[
     seen.set(base, count);
     const label = count === 1 ? base : `${base} (${count})`;
     const path = project.sources.find((source) => source.isDefault)?.path ?? project.sources[0]?.path;
-    const description = project.kind === "personal"
-      ? "No project fits the prompt; start a thread that does not work in a project."
-      : [
-          `Project ${project.name}.`,
-          path === undefined ? "" : `Files at ${path}.`,
-          project.gitRemoteUrl === null ? "" : `Git remote ${project.gitRemoteUrl}.`,
-        ]
-          .filter(Boolean)
-          .join(" ");
-    return { label, project, description };
+    return { label, project, description: projectDescription(project, profiles.get(project.id), path) };
   });
 }
 

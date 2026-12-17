@@ -2,218 +2,346 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
-import { decisionFromAnswer, projectOptions } from "../lib/decision.ts";
+import { projectOptions, readmeSummary } from "../lib/decision.ts";
 
 const PROJECTS = [
   {
     id: "proj_gogogo",
     name: "gogogo",
-    kind: "standard",
-    gitRemoteUrl: "https://github.com/calionta/gogogo.git",
-    sources: [{ path: "/home/deploy/repos/gogogo", isDefault: true }],
+    kind: "plugin",
+    gitRemoteUrl: "https://github.com/calionauta/gogogo.git",
+    sources: [{ path: "/repos/gogogo", isDefault: true }],
   },
   {
     id: "proj_admin",
     name: "server-admin",
-    kind: "standard",
-    gitRemoteUrl: null,
-    sources: [{ path: "/home/deploy/repos/server-admin", isDefault: true }],
+    kind: "plugin",
+    gitRemoteUrl: "https://github.com/calionauta/server-blueprint.git",
+    sources: [{ path: "/repos/server-blueprint", isDefault: true }],
   },
-  {
-    id: "proj_personal",
-    name: "Personal",
-    kind: "personal",
-    gitRemoteUrl: null,
-    sources: [{ path: "/home/deploy/personal", isDefault: true }],
-  },
+  { id: "proj_personal", name: "Personal", kind: "personal", gitRemoteUrl: null, sources: [{ path: "/home/deploy", isDefault: true }] },
 ];
 
-const defaultSettings = {
-  baseUrl: "http://decision.test/typesafe/v1/",
-  model: "jev-latest",
-  apiKey: "test-key",
-  threshold: 0.8,
-  includePersonal: true,
-  autoPick: false,
-  projectInstructions: "Prefer the repo the prompt names.",
+const READMES = {
+  "/repos/gogogo/README.md":
+    "# gogogo\n\n[![Build](badge.svg)](https://ci)\n\n**An agent-native product foundation in Go.** [docs](https://docs.gogogo.dev)\n\n```sh\nsecret code sample\n```\n",
+  "/repos/server-blueprint/README.md": "Server blueprint: the host's agents, services and skills.",
 };
 
-function systemOne(choice, confidence, probabilities = { gogogo: confidence, "server-admin": 1 - confidence }) {
-  return new Response(
-    JSON.stringify({
-      answers: { project: { type: "choice", choice, confidence, probabilities } },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
+const THREADS = {
+  proj_gogogo: [
+    { title: "fix parse_duration", titleFallback: null, updatedAt: 30 },
+    { title: null, titleFallback: "Fallback title", updatedAt: 40 },
+  ],
+  proj_admin: [],
+};
+
+function systemOne(choice, confidence, probabilities) {
+  return new Response(JSON.stringify({ answers: { project: { type: "choice", choice, confidence, probabilities } } }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
 }
 
-async function setup({ settings = {}, projects = PROJECTS, respond = () => systemOne("gogogo", 0.93) } = {}) {
+async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, threads = THREADS, respond } = {}) {
   const calls = [];
-  const originalFetch = globalThis.fetch;
+  const reads = [];
+  const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    calls.push({ url, init, body: JSON.parse(init.body) });
-    return respond(url, init);
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), init, body });
+    if (respond) return respond(String(url), init);
+    return systemOne("gogogo", 0.93, { gogogo: 0.93, "server-admin": 0.07, Personal: 0 });
   };
   const { bb, harness } = createFakePluginHost({
     pluginId: "project-router",
-    settings: { ...defaultSettings, ...settings },
+    settings: {
+      baseUrl: "http://decision.test/typesafe/v1",
+      model: "jev-latest",
+      apiKey: "secret-key",
+      threshold: 0.8,
+      includePersonal: true,
+      autoPick: false,
+      holdSend: true,
+      projectInstructions: "Prefer the repo the prompt names.",
+      ...settings,
+    },
     sdk: {
       projects: {
-        list: async ({ includePersonal } = {}) =>
-          includePersonal === false ? projects.filter((p) => p.kind !== "personal") : projects,
+        list: async (args) => projects.filter((project) => args?.includePersonal === true || project.kind !== "personal"),
+      },
+      files: {
+        read: async ({ path }) => {
+          reads.push(path);
+          if (!(path in readmes)) throw new Error("HTTP 404: Path does not exist");
+          return { content: readmes[path] };
+        },
+      },
+      threads: {
+        list: async ({ projectId }) => threads[projectId] ?? [],
       },
     },
   });
   await plugin(bb);
   return {
-    harness,
     calls,
-    async cleanup() {
-      globalThis.fetch = originalFetch;
-      await harness.dispose();
+    reads,
+    harness,
+    cleanup: () => {
+      globalThis.fetch = previousFetch;
     },
   };
 }
 
-test("confident pick maps the model's label back to the project and sends the System One criteria", async (t) => {
+test("route sends the enriched criteria: README prose, recent thread titles, path and git remote", async (t) => {
   const env = await setup();
   t.after(() => env.cleanup());
-  const result = await env.harness.behavior.callRpc("route", { text: "fix parse_duration in the gogogo endpoint" });
+  const outcome = await env.harness.behavior.callRpc("route", { text: "fix the parse_duration crash" });
 
   assert.equal(env.calls.length, 1);
   assert.equal(env.calls[0].url, "http://decision.test/typesafe/v1/systemone");
-  assert.equal(env.calls[0].init.headers.authorization, "Bearer test-key");
+  assert.equal(env.calls[0].init.headers.authorization, "Bearer secret-key");
   assert.equal(env.calls[0].body.model, "jev-latest");
-  assert.equal(env.calls[0].body.state.prompt, "fix parse_duration in the gogogo endpoint");
+  assert.equal(env.calls[0].body.state.prompt, "fix the parse_duration crash");
+
   const question = env.calls[0].body.questions.project;
   assert.equal(question.type, "choice");
-  assert.match(question.instructions, /Prefer the repo the prompt names\./);
-  assert.deepEqual(Object.keys(question.criteria), ["gogogo", "server-admin", "Personal"]);
-  assert.match(question.criteria.gogogo, /repos\/gogogo/);
+  assert.match(question.instructions, /README summary/);
+  assert.match(question.instructions, /Prefer the repo the prompt names/);
 
-  assert.equal(result.projectId, "proj_gogogo");
-  assert.equal(result.projectName, "gogogo");
-  assert.equal(result.confident, true);
-  assert.equal(result.confidence, 0.93);
-  assert.equal(result.threshold, 0.8);
-  assert.equal(result.probabilities[0].projectId, "proj_gogogo");
-  assert.equal(result.model, "jev-latest");
+  const criteria = question.criteria;
+  assert.deepEqual(Object.keys(criteria), ["gogogo", "server-admin", "Personal"]);
+  assert.match(criteria.gogogo, /About: gogogo An agent-native product foundation in Go\. docs/);
+  assert.match(criteria.gogogo, /Recent threads: Fallback title; fix parse_duration\./);
+  assert.match(criteria.gogogo, /Files at \/repos\/gogogo\./);
+  assert.match(criteria.gogogo, /Git remote https:\/\/github\.com\/calionauta\/gogogo\.git\./);
+  assert.doesNotMatch(criteria.gogogo, /secret code sample|Build|\[docs\]/);
+  assert.match(criteria.Personal, /does not work in a project/);
+
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.projectId, "proj_gogogo");
+  assert.equal(outcome.decision.projectName, "gogogo");
+  assert.equal(outcome.decision.confident, true);
+  assert.equal(outcome.decision.threshold, 0.8);
+  assert.equal(outcome.decision.model, "jev-latest");
+  assert.equal(outcome.decision.probabilities[0].projectId, "proj_gogogo");
 });
 
-test("below the threshold the pick is returned but not confident", async (t) => {
-  const env = await setup({ respond: () => systemOne("gogogo", 0.62, { gogogo: 0.62, "server-admin": 0.38 }) });
+test("route tolerates a missing README and still answers", async (t) => {
+  const env = await setup({ readmes: {} });
   t.after(() => env.cleanup());
-  const result = await env.harness.behavior.callRpc("route", { text: "notes" });
-  assert.equal(result.projectId, "proj_gogogo");
-  assert.equal(result.confident, false);
-  assert.equal(result.probabilities[1].name, "server-admin");
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "ok");
+  const criteria = env.calls[0].body.questions.project.criteria;
+  assert.doesNotMatch(criteria.gogogo, /About:/);
+  assert.match(criteria.gogogo, /Recent threads:/);
 });
 
-test("a label the plugin never offered is an error", async (t) => {
-  const env = await setup({ respond: () => systemOne("ghost", 0.9, {}) });
+test("a pick below the threshold comes back not confident", async (t) => {
+  const env = await setup({ respond: () => systemOne("gogogo", 0.41, { gogogo: 0.44, "server-admin": 0.17 }) });
   t.after(() => env.cleanup());
-  await assert.rejects(
-    env.harness.behavior.callRpc("route", { text: "hello" }),
-    /unknown option "ghost"/,
-  );
-});
-
-test("missing API key fails before calling the endpoint", async (t) => {
-  const env = await setup({ settings: { apiKey: "" } });
-  t.after(() => env.cleanup());
-  await assert.rejects(
-    env.harness.behavior.callRpc("route", { text: "hello" }),
-    /bb plugin config project-router set apiKey/,
-  );
-  assert.equal(env.calls.length, 0);
-});
-
-test("HTTP errors are reported with their status and body", async (t) => {
-  const env = await setup({
-    respond: () => new Response("system cpu overloaded", { status: 503 }),
-  });
-  t.after(() => env.cleanup());
-  await assert.rejects(
-    env.harness.behavior.callRpc("route", { text: "hello" }),
-    /HTTP 503: system cpu overloaded/,
-  );
-});
-
-test("a single project needs no model call", async (t) => {
-  const env = await setup({
-    projects: [PROJECTS[0]],
-    settings: { includePersonal: false },
-  });
-  t.after(() => env.cleanup());
-  const result = await env.harness.behavior.callRpc("route", { text: "anything" });
-  assert.equal(env.calls.length, 0);
-  assert.equal(result.projectId, "proj_gogogo");
-  assert.equal(result.confident, true);
+  const outcome = await env.harness.behavior.callRpc("route", { text: "melhorar o jogo de terapia" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.confident, false);
+  assert.equal(outcome.decision.confidence, 0.41);
+  assert.equal(outcome.decision.probabilities[0].probability, 0.44);
 });
 
 test("excluding Personal drops it from the criteria", async (t) => {
   const env = await setup({ settings: { includePersonal: false } });
   t.after(() => env.cleanup());
-  await env.harness.behavior.callRpc("route", { text: "x" });
+  await env.harness.behavior.callRpc("route", { text: "anything" });
   assert.deepEqual(Object.keys(env.calls[0].body.questions.project.criteria), ["gogogo", "server-admin"]);
+  assert.doesNotMatch(env.calls[0].body.questions.project.instructions, /Personal option/);
 });
 
-test("CLI dry-run prints the pick, threshold verdict and probabilities; --json emits the decision", async (t) => {
-  const env = await setup();
+test("a single option answers without calling the model", async (t) => {
+  const env = await setup({ projects: [PROJECTS[0]] });
   t.after(() => env.cleanup());
-
-  const text = await env.harness.runCli(["route", "fix", "parse_duration"]);
-  assert.equal(text.exitCode, 0);
-  assert.match(text.stdout, /Picked: gogogo \(proj_gogogo\)/);
-  assert.match(text.stdout, /Confidence: 0\.93 \(threshold 0\.8 → sets the picker\)/);
-  assert.match(text.stdout, /0\.93 {2}gogogo \(proj_gogogo\)/);
-  assert.equal(env.calls[0].body.state.prompt, "fix parse_duration");
-
-  const json = await env.harness.runCli(["route", "--json", "hello"]);
-  assert.equal(json.exitCode, 0);
-  assert.equal(JSON.parse(json.stdout).projectId, "proj_gogogo");
-});
-
-test("CLI dry-run says NOT set below the threshold", async (t) => {
-  const env = await setup({ respond: () => systemOne("gogogo", 0.31, { gogogo: 0.31 }) });
-  t.after(() => env.cleanup());
-  const result = await env.harness.runCli(["route", "uncertain prompt"]);
-  assert.equal(result.exitCode, 0);
-  assert.match(result.stdout, /NOT set: shown for the user to apply/);
-});
-
-test("duplicate project names get unique labels; Personal is described as no project", () => {
-  const options = projectOptions([
-    PROJECTS[0],
-    { ...PROJECTS[0], id: "proj_dup" },
-    PROJECTS[2],
-  ]);
-  assert.deepEqual(options.map((o) => o.label), ["gogogo", "gogogo (2)", "Personal"]);
-  assert.match(options[2].description, /does not work in a project/);
-});
-
-test("an answer probability missing from the model is zero", () => {
-  const decision = decisionFromAnswer(
-    { type: "choice", choice: "gogogo", confidence: 0.9 },
-    projectOptions(PROJECTS),
-    0.8,
-    "jev-latest",
-    5,
-  );
-  assert.equal(decision.probabilities.find((p) => p.projectId === "proj_admin").probability, 0);
-});
-
-test("config RPC reports autoPick, threshold and the personal project even without an API key", async (t) => {
-  const env = await setup({ settings: { apiKey: "", autoPick: true } });
-  t.after(() => env.cleanup());
-  const config = await env.harness.behavior.callRpc("config", {});
-  assert.deepEqual(config, { autoPick: true, threshold: 0.8, personalProjectId: "proj_personal" });
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.projectId, "proj_gogogo");
+  assert.equal(outcome.decision.confidence, 1);
+  assert.match(outcome.decision.model, /model skipped/);
   assert.equal(env.calls.length, 0);
 });
 
-test("config RPC defaults autoPick to off and reports no personal project when it is absent", async (t) => {
-  const env = await setup({ projects: PROJECTS.filter((p) => p.kind !== "personal") });
+test("an answer naming an unknown option is a response error", async (t) => {
+  const env = await setup({ respond: () => systemOne("nowhere", 0.9, {}) });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "error");
+  assert.equal(outcome.error.kind, "response");
+  assert.match(outcome.error.message, /unknown option "nowhere"/);
+});
+
+test("HTTP failures become typed errors: auth, quota, endpoint, server", async (t) => {
+  const cases = [
+    [401, "auth"],
+    [403, "auth"],
+    [429, "quota"],
+    [402, "quota"],
+    [404, "endpoint"],
+    [503, "server"],
+  ];
+  for (const [status, kind] of cases) {
+    const env = await setup({ respond: () => new Response("nope", { status }) });
+    t.after(() => env.cleanup());
+    const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+    assert.equal(outcome.status, "error", `HTTP ${status}`);
+    assert.equal(outcome.error.kind, kind, `HTTP ${status}`);
+  }
+});
+
+test("a refused connection is a network error and a timeout is a timeout error", async (t) => {
+  let env = await setup({
+    respond: () => {
+      throw new TypeError("fetch failed");
+    },
+  });
+  t.after(() => env.cleanup());
+  let outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.error.kind, "network");
+  assert.match(outcome.error.message, /Could not reach http:\/\/decision\.test\/typesafe\/v1/);
+
+  env = await setup({
+    respond: () => {
+      const error = new Error("The operation was aborted due to timeout");
+      error.name = "TimeoutError";
+      throw error;
+    },
+  });
+  t.after(() => env.cleanup());
+  outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.error.kind, "timeout");
+});
+
+test("a missing API key reports setup without calling the model", async (t) => {
+  const env = await setup({ settings: { apiKey: "" } });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "error");
+  assert.equal(outcome.error.kind, "setup");
+  assert.equal(env.calls.length, 0);
+});
+
+test("config reports settings, setup state and health; a failed route flips health to error until a good call", async (t) => {
+  let fail = true;
+  const env = await setup({
+    respond: () => (fail ? new Response("bad key", { status: 401 }) : systemOne("gogogo", 0.93)),
+  });
+  t.after(() => env.cleanup());
+
+  let config = await env.harness.behavior.callRpc("config", {});
+  assert.equal(config.autoPick, false);
+  assert.equal(config.holdSend, true);
+  assert.equal(config.threshold, 0.8);
+  assert.equal(config.personalProjectId, "proj_personal");
+  assert.equal(config.configured, true);
+  assert.equal(config.health.state, "unknown");
+
+  await env.harness.behavior.callRpc("route", { text: "anything" });
+  config = await env.harness.behavior.callRpc("config", {});
+  assert.equal(config.health.state, "error");
+  assert.equal(config.health.error.kind, "auth");
+  assert.equal(typeof config.health.checkedAt, "number");
+
+  fail = false;
+  const check = await env.harness.behavior.callRpc("check", {});
+  assert.equal(check.ok, true);
+  assert.equal(typeof check.latencyMs, "number");
+  config = await env.harness.behavior.callRpc("config", {});
+  assert.equal(config.health.state, "ok");
+  assert.equal(config.health.error, null);
+});
+
+test("config reports not configured without an API key and never calls the model", async (t) => {
+  const env = await setup({ settings: { apiKey: "", autoPick: true } });
   t.after(() => env.cleanup());
   const config = await env.harness.behavior.callRpc("config", {});
-  assert.deepEqual(config, { autoPick: false, threshold: 0.8, personalProjectId: null });
+  assert.equal(config.configured, false);
+  assert.equal(config.autoPick, true);
+  assert.equal(env.calls.length, 0);
+});
+
+test("check probes the model with at most two projects and reports failure", async (t) => {
+  const env = await setup({ respond: () => new Response("quota", { status: 429 }) });
+  t.after(() => env.cleanup());
+  const result = await env.harness.behavior.callRpc("check", {});
+  assert.equal(result.ok, false);
+  assert.equal(result.error.kind, "quota");
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(Object.keys(env.calls[0].body.questions.project.criteria), ["gogogo", "server-admin"]);
+  assert.deepEqual(env.calls[0].body.state, { probe: "health check" });
+});
+
+test("CLI route prints the pick, threshold verdict and probabilities; --json emits the outcome", async (t) => {
+  const env = await setup();
+  t.after(() => env.cleanup());
+  const text = await env.harness.runCli(["route", "fix the", "duration bug"]);
+  assert.equal(text.exitCode, 0);
+  assert.match(text.stdout, /Picked: gogogo \(proj_gogogo\)/);
+  assert.match(text.stdout, /Confidence: 0\.93 \(threshold 0\.8 → sets the picker\)/);
+  assert.match(text.stdout, /0\.93  gogogo \(proj_gogogo\)/);
+  assert.equal(env.calls[0].body.state.prompt, "fix the duration bug");
+
+  const json = await env.harness.runCli(["route", "--json", "anything"]);
+  assert.equal(json.exitCode, 0);
+  assert.equal(JSON.parse(json.stdout).status, "ok");
+  assert.equal(JSON.parse(json.stdout).decision.projectId, "proj_gogogo");
+});
+
+test("CLI route says NOT set below the threshold and exits 1 on a decision error", async (t) => {
+  let env = await setup({ respond: () => systemOne("gogogo", 0.31) });
+  t.after(() => env.cleanup());
+  const low = await env.harness.runCli(["route", "anything"]);
+  assert.equal(low.exitCode, 0);
+  assert.match(low.stdout, /NOT set: shown for the user to apply/);
+
+  env = await setup({ respond: () => new Response("bad", { status: 401 }) });
+  t.after(() => env.cleanup());
+  const failed = await env.harness.runCli(["route", "anything"]);
+  assert.equal(failed.exitCode, 1);
+  assert.match(failed.stdout, /Error \(auth\)/);
+});
+
+test("CLI catalog prints the criteria descriptions the model sees", async (t) => {
+  const env = await setup();
+  t.after(() => env.cleanup());
+  const out = await env.harness.runCli(["catalog"]);
+  assert.equal(out.exitCode, 0);
+  assert.match(out.stdout, /gogogo \(proj_gogogo\)/);
+  assert.match(out.stdout, /About: gogogo An agent-native product foundation in Go/);
+  assert.match(out.stdout, /Recent threads: Fallback title; fix parse_duration/);
+});
+
+test("CLI check reports the answer latency", async (t) => {
+  const env = await setup();
+  t.after(() => env.cleanup());
+  const out = await env.harness.runCli(["check"]);
+  assert.equal(out.exitCode, 0);
+  assert.match(out.stdout, /Decision model answered in \d+ ms/);
+});
+
+test("readmeSummary strips markdown, badges, links and code, and truncates on a word", () => {
+  assert.equal(
+    readmeSummary("# Title\n\n[![x](b.svg)](u)\n\n**Bold** [word](https://e.com) <span>skip</span>\n\n```\ncode\n```"),
+    "Title Bold word skip",
+  );
+  const long = readmeSummary("word ".repeat(80));
+  assert.ok(long.length <= 261);
+  assert.ok(long.endsWith("…"));
+});
+
+test("projectOptions dedupes labels, describes Personal as no-project and survives no profile", () => {
+  const options = projectOptions(
+    [PROJECTS[0], { ...PROJECTS[0], id: "proj_copy" }, PROJECTS[2]],
+    new Map(),
+  );
+  assert.deepEqual(
+    options.map((option) => option.label),
+    ["gogogo", "gogogo (2)", "Personal"],
+  );
+  assert.match(options[0].description, /Files at \/repos\/gogogo/);
+  assert.match(options[2].description, /does not work in a project/);
 });
