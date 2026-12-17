@@ -3,14 +3,14 @@
 A card above the New thread composer names the project the prompt belongs to, shows the model's confidence, and sets the picker before you send; you still send the thread yourself.
 
 - A confident pick sets the picker while you type; a project you chose yourself is never overwritten (the card offers **Use** for the suggested one).
-- When the model is unsure, it shows its two closest projects with percentages.
-- Optionally suggests recent local git repos that aren't BB projects yet (marked GitHub / Not in bb yet); adding one asks for a name and a click, never automatic.
+- When the model is unsure, it shows its two closest projects with percentages, plus any matching local git repos.
+- Optionally suggests recent local git repos that aren't BB projects yet (GitHub icon and Not in bb yet badges); adding one asks for a name and a click, never automatic.
 - While a pick is being decided, Enter and the send button wait for it.
 - When the model is unset or failing, the card says why and links to the settings.
 
 ## How it works
 
-The plugin describes each project to a TypeSafe System One decision model: name, README start, five recent thread titles, folder and git remote. With local repo suggestions enabled it also describes recent non-project git repos by name, remote and README start (never their path). Summaries are cached for ten minutes. The model returns a project and a confidence score; at or above the threshold the picker is set, below it the card offers the top picks.
+The plugin describes each project to a TypeSafe System One decision model: name, README start, five recent thread titles, folder and git remote. With local repo suggestions enabled it also describes recent non-project git repos by name, remote and README start (never their path). Summaries are cached for ten minutes. The model returns a project and a confidence score; at or above the threshold the picker is set, below it the card offers the closest projects and local repos.
 
 ## Requirements
 

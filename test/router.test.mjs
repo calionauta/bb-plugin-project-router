@@ -384,6 +384,25 @@ test("CLI catalog prints the criteria descriptions the model sees", async (t) =>
   assert.match(out.stdout, /Recent threads: Fallback title; fix parse_duration/);
 });
 
+test("CLI catalog lists local repo candidates when suggestLocalRepos is on", async (t) => {
+  const env = await setup({
+    settings: { suggestLocalRepos: true },
+    discovered: LOCAL_REPOS,
+    readmes: { ...READMES, "/work/private/novo-projeto/README.md": "A tiny CLI for invoices." },
+  });
+  t.after(() => env.cleanup());
+  const json = await env.harness.runCli(["catalog", "--json"]);
+  assert.equal(json.exitCode, 0);
+  const options = JSON.parse(json.stdout);
+  const local = options.find((option) => option.label === "novo-projeto");
+  assert.equal(local.kind, "local_repo");
+  assert.equal(local.id, "/work/private/novo-projeto");
+  assert.match(local.description, /not a bb project yet/);
+  const text = await env.harness.runCli(["catalog"]);
+  assert.equal(text.exitCode, 0);
+  assert.match(text.stdout, /novo-projeto \(\/work\/private\/novo-projeto, not in bb yet\)/);
+});
+
 test("CLI check reports the answer latency", async (t) => {
   const env = await setup();
   t.after(() => env.cleanup());

@@ -196,6 +196,24 @@ function composerHostId(composer: ReturnType<typeof useComposer>): string | null
   return null;
 }
 
+async function selectProject(
+  composer: ReturnType<typeof useComposer>,
+  projectId: string,
+  waitMs = 0,
+): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const settled = await composer.setSelection({ projectId });
+      if (settled.projectId === projectId) return true;
+    } catch {
+      // The composer can remount while a new project appears; retry below when asked.
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
 const SUBMIT_SELECTOR = 'button[type="submit"][data-promptbox-submit-action]';
 const EDITOR_SELECTOR = "[data-promptbox-editor-content]";
 const TYPEAHEAD_SELECTOR = "[data-promptbox-typeahead-menu]";
@@ -305,7 +323,7 @@ function RepoBadges({ repo }: { repo: LocalRepo }) {
     <>
       {isGitHubUrl(repo.originUrl) ? (
         <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px] font-medium">
-          <Icon name="GitBranch" className="size-3" />
+          <Icon name="GithubLogo" className="size-3 fill-current [&_*]:stroke-0" />
           GitHub
         </Badge>
       ) : (
@@ -416,19 +434,11 @@ function DecisionCard({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 max-w-[320px] gap-1.5 px-2.5 text-xs"
+                  className="h-7 max-w-[360px] gap-1.5 px-2.5 text-xs"
                   onClick={() => onChooseRepo(option.localRepo as LocalRepo)}
                 >
-                  <Icon name="GitBranch" className="size-3.5" />
                   <span className="truncate">{option.name}</span>
-                  {isGitHubUrl(option.localRepo.originUrl) ? (
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
-                      GitHub
-                    </Badge>
-                  ) : null}
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px] font-normal">
-                    Not in bb yet
-                  </Badge>
+                  <RepoBadges repo={option.localRepo} />
                   <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium">
                     {percent(option.probability)}
                   </Badge>
@@ -464,7 +474,7 @@ function ConfirmRepoCard({
         <div className="flex flex-wrap items-center gap-1.5">
           {isGitHubUrl(pending.repo.originUrl) ? (
             <Badge variant="secondary" className="gap-1 px-1.5 py-0 text-[10px] font-medium">
-              <Icon name="GitBranch" className="size-3" />
+              <Icon name="GithubLogo" className="size-3 fill-current [&_*]:stroke-0" />
               GitHub
             </Badge>
           ) : null}
@@ -577,17 +587,16 @@ function RouterBanner() {
             decision.confident &&
             (alreadySelected || (decisionChanged && (selection === null || ownsPicker || startsUnassigned)))
           ) {
-            entries.set(key, { ...latest, lastAuto: decision.projectId });
-            if (!alreadySelected) {
-              try {
-                // Switching the project remounts plugin surfaces; module state keeps the outcome.
-                await composer.setSelection({ projectId: decision.projectId });
-              } catch {
-                // Keep it as a suggestion if the picker could not be changed.
-              }
-            }
+            // Switching the project remounts plugin surfaces; module state keeps the outcome.
+            const selected = alreadySelected || (await selectProject(composer, decision.projectId));
             if (entryOf(key).seq !== seq) return;
-            patch(key, { outcome: { status: "ok", decision }, applied: true, settledText: value, pendingText: null });
+            patch(key, {
+              ...(selected ? { lastAuto: decision.projectId } : {}),
+              outcome: { status: "ok", decision },
+              applied: selected,
+              settledText: value,
+              pendingText: null,
+            });
             return;
           }
           patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null });
@@ -685,15 +694,14 @@ function RouterBanner() {
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
   const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
-    patch(key, {
-      applied: true,
-      lastAuto: projectId,
-      outcome: {
-        status: "ok",
-        decision: { ...decision, kind: "project", localRepo: null, projectId, projectName, confident: true },
-      },
+    const next: Decision = { ...decision, kind: "project", localRepo: null, projectId, projectName, confident: true };
+    void selectProject(composer, projectId, 3000).then((selected) => {
+      patch(key, {
+        ...(selected ? { lastAuto: projectId } : {}),
+        applied: selected,
+        outcome: { status: "ok", decision: next },
+      });
     });
-    void composer.setSelection({ projectId }).catch(() => patch(key, { applied: false }));
   };
 
   const chooseLocalRepo = (repo: LocalRepo) => {
@@ -730,23 +738,24 @@ function RouterBanner() {
                 model: "",
                 latencyMs: 0,
               };
-        patch(key, {
-          confirmRepo: null,
-          applied: true,
-          lastAuto: result.projectId,
-          outcome: {
-            status: "ok",
-            decision: {
-              ...base,
-              kind: "project",
-              projectId: result.projectId,
-              projectName: result.projectName,
-              localRepo: null,
-              confident: true,
-            },
-          },
+        const decision: Decision = {
+          ...base,
+          kind: "project",
+          projectId: result.projectId,
+          projectName: result.projectName,
+          localRepo: null,
+          confident: true,
+        };
+        void selectProject(composer, result.projectId, 8000).then((selected) => {
+          const latest = entryOf(key);
+          if (latest.confirmRepo === null || latest.confirmRepo.repo.path !== pending.repo.path) return;
+          patch(key, {
+            confirmRepo: null,
+            applied: selected,
+            ...(selected ? { lastAuto: result.projectId } : {}),
+            outcome: { status: "ok", decision },
+          });
         });
-        void composer.setSelection({ projectId: result.projectId }).catch(() => patch(key, { applied: false }));
       },
       (cause: unknown) => {
         const after = entryOf(key);

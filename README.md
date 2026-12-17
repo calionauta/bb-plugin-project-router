@@ -22,7 +22,7 @@ Then open Settings → Project Router and set the decision endpoint, model and A
 | `baseUrl` | `https://api.typesafe.ai/v1` | Any endpoint that speaks TypeSafe's System One API, including your own gateway; the plugin POSTs to `{baseUrl}/systemone`. |
 | `model` | `jev-latest` | Decision model id. |
 | `apiKey` | — | Bearer key. Stored as a BB plugin secret (a mode-0600 file in the plugin's secrets folder, never in `bb.db` and never sent to the UI). |
-| `threshold` | `0.8` | Confidence needed to set the project picker automatically; below it the top two picks are offered as **Use …** buttons. |
+| `threshold` | `0.8` | Confidence needed to set the project picker automatically; below it the top two projects (and up to two local repos) are offered as buttons. |
 | `autoPick` | `false` | The composer's toggle starts on, so routing runs without clicking the folder-search icon. |
 | `holdSend` | `true` | While the draft's project is being decided (~1 s), Enter and the send button wait and the send button dims. |
 | `includePersonal` | `true` | Offer “Personal” (Don't work in a project) as a choice. |
@@ -37,7 +37,9 @@ The plugin settings page also has a **Connection** section: Connected / Failing 
 
 - **Toggle**: the folder-search icon in the New thread composer's action row. Its tooltip says whether routing is on or off; it is disabled with an explanation when the decision model is not set up. With `autoPick` on, it starts on.
 - **As you type**: the card above the composer says *Matching your prompt to a project…*, then either *Project set to <project>* (with confidence and latency), *Looks like <project>* + **Use <project>** when you already picked a project (never overwritten), or *Not sure which project* with the top two options as **Use …** buttons and percentage badges.
-- **Repos not in BB yet** (with `suggestLocalRepos` on): when a prompt matches a recent git repo on the thread's machine that isn't a project, the card shows it with a **GitHub** badge (when the remote is GitHub) and **Not in bb yet**. A candidate repo is never applied automatically: clicking **Add <repo> as a project…** opens an inline name field and **Create project & use**, which creates the project for that folder and sets the picker. At most two local candidates appear in the *Not sure* card.
+- **Repos not in BB yet** (with `suggestLocalRepos` on, in Settings or `bb plugin config project-router set suggestLocalRepos true`): when a prompt matches a recent git repo on the thread's machine that isn't a project, the card shows it with a **GitHub** badge and icon (when the remote is GitHub) and **Not in bb yet**. A candidate repo is never applied automatically: clicking **Add <repo> as a project…** opens an inline name field and **Create project & use**, which creates the project for that folder and sets the picker (retrying until the composer has the new project). At most two local candidates appear in the *Not sure* card.
+
+![Project Router suggesting notes-vault, a GitHub repo not in BB yet](screenshots/local-repo.png)
 - **Failures**: the card explains what broke in plain words (e.g. *The decision endpoint rejected the API key*) with a hint, the technical message, **Retry** and, when it helps, **Open settings**.
 - **Not set up**: a setup card links straight to the plugin settings page.
 
@@ -50,7 +52,7 @@ Each project becomes one choice criterion built from cached project signals (reb
 - the titles of its 5 most recently updated threads;
 - `Personal` is described as "no project fits the prompt" when `includePersonal` is on.
 
-When `suggestLocalRepos` is on, recent git repos discovered on the thread's machine that are not projects are added as choices too: repo name, git remote and the first ~260 characters of its `README.md`. The absolute file path is never sent to the model; it only appears locally in the confirm card. Discovery and READMEs are cached per host for 10 minutes, and a failed scan just leaves normal project routing working.
+When `suggestLocalRepos` is on, recent git repos discovered on the thread's machine that are not projects are added as choices too: repo name, git remote and the first ~260 characters of its `README.md`. The machine is the composer's selected environment, else the selected project's host, else the first active host. The absolute file path is never sent to the model; it only appears locally in the confirm card. Discovery and READMEs are cached per host for 10 minutes and dropped after a project is created from that host; a failed scan just leaves normal project routing working.
 
 Each decision sends your prompt and these summaries to the endpoint you configured. `bb project-router catalog` prints exactly what the model is given, so you can tune the signal.
 

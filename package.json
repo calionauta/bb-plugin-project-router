@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-project-router",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -9,7 +9,9 @@
     "composer",
     "classifier",
     "decision-model",
-    "typesafe"
+    "typesafe",
+    "local-repos",
+    "git-repos"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -17,7 +19,7 @@
   },
   "bb": {
     "name": "Project Router",
-    "description": "Set a new thread's project from its prompt before you send it.",
+    "description": "Set a new thread's project from the prompt you type, and suggest local git repos that aren't BB projects yet.",
     "branding": {
       "icon": "FolderSearch"
     },
@@ -28,7 +30,8 @@
     "category": "thread-management",
     "screenshots": [
       "./screenshots/project-picked.png",
-      "./screenshots/unsure.png"
+      "./screenshots/unsure.png",
+      "./screenshots/local-repo.png"
     ]
   },
   "dependencies": {
