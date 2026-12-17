@@ -29,6 +29,7 @@ type PluginConfig = {
   threshold: number;
   personalProjectId: string | null;
   configured: boolean;
+  apiKeySet: boolean;
   health: { state: "unknown" | "ok" | "error"; checkedAt: number | null; error: RouteError | null };
   baseUrl: string;
   model: string;
@@ -178,6 +179,7 @@ function BannerCard({
 }) {
   return (
     <div
+      aria-live="polite"
       className={cn(
         "mb-2 flex items-start gap-3 rounded-xl border bg-card px-3 py-2.5 text-sm shadow-sm",
         tone === "error" ? "border-destructive/40" : "border-border/80",
@@ -214,7 +216,7 @@ function RouterToggle() {
   const enabled = configured && entry.enabled;
   const tooltip =
     config === null
-      ? "Project Router"
+      ? "Project Router is loading its settings…"
       : !configured
         ? "Project Router isn't set up yet — add a decision model in settings"
         : enabled
@@ -367,9 +369,11 @@ function RouterBanner() {
       const current = entryOf(key);
       const seq = current.seq + 1;
       patch(key, { seq, pendingText: value, settledText: null, outcome: null, applied: false });
-      void rpc.call("route", { text: value }).then(
+      // The RPC caps prompt text at 4000 characters; keep the full draft text as the settled key.
+      void rpc.call("route", { text: value.slice(0, 4000) }).then(
         async (outcome) => {
-          if (entryOf(key).seq !== seq) return;
+          const atAnswer = entryOf(key);
+          if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
           if (outcome.status === "error") {
             patch(key, { outcome: outcome as Outcome, settledText: value, pendingText: null });
             return;
@@ -381,13 +385,16 @@ function RouterBanner() {
           const decisionChanged = latest.lastAuto !== decision.projectId;
           const ownsPicker = latest.lastAuto !== null && selection === latest.lastAuto;
           const startsUnassigned = personal !== null && latest.initialProject === personal && selection === personal;
-          if (decision.confident && decisionChanged && (selection === null || ownsPicker || startsUnassigned)) {
+          const alreadySelected = selection === decision.projectId;
+          if (decision.confident && (alreadySelected || (decisionChanged && (selection === null || ownsPicker || startsUnassigned)))) {
             entries.set(key, { ...latest, lastAuto: decision.projectId });
-            try {
-              // Switching the project remounts plugin surfaces; module state keeps the outcome.
-              await composer.setSelection({ projectId: decision.projectId });
-            } catch {
-              // Keep it as a suggestion if the picker could not be changed.
+            if (!alreadySelected) {
+              try {
+                // Switching the project remounts plugin surfaces; module state keeps the outcome.
+                await composer.setSelection({ projectId: decision.projectId });
+              } catch {
+                // Keep it as a suggestion if the picker could not be changed.
+              }
             }
             if (entryOf(key).seq !== seq) return;
             patch(key, { outcome: { status: "ok", decision }, applied: true, settledText: value, pendingText: null });
@@ -396,7 +403,8 @@ function RouterBanner() {
           patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null });
         },
         (cause: unknown) => {
-          if (entryOf(key).seq !== seq) return;
+          const atAnswer = entryOf(key);
+          if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
           patch(key, {
             settledText: value,
             pendingText: null,
@@ -488,7 +496,7 @@ function RouterBanner() {
 
   const applyDecision = (decision: Decision, projectId: string, projectName: string) => {
     patch(key, { applied: true, lastAuto: projectId, outcome: { status: "ok", decision: { ...decision, projectId, projectName, confident: true } } });
-    void composer.setSelection({ projectId }).catch(() => {});
+    void composer.setSelection({ projectId }).catch(() => patch(key, { applied: false }));
   };
 
   let content: React.ReactNode = null;
@@ -586,10 +594,20 @@ function SettingsStatus() {
     );
   }, [rpc]);
 
+  // Re-read the status whenever a setting changes above, and drop a stale probe result.
+  const settingsKey = JSON.stringify(settings.values ?? {});
   useEffect(() => {
+    setProbe({ state: "idle" });
     load();
+  }, [load, settingsKey]);
+  useEffect(() => {
     window.addEventListener("focus", load);
-    return () => window.removeEventListener("focus", load);
+    // Secret settings are not in useSettings().values, so poll while this page is open to catch saved keys.
+    const timer = window.setInterval(load, 2500);
+    return () => {
+      window.removeEventListener("focus", load);
+      window.clearInterval(timer);
+    };
   }, [load]);
 
   const runCheck = () => {
@@ -611,7 +629,6 @@ function SettingsStatus() {
     );
   };
 
-  const values = settings.values ?? {};
   const failingError =
     probe.state === "done" && !probe.ok
       ? probe.error
@@ -658,7 +675,7 @@ function SettingsStatus() {
           size="sm"
           variant="outline"
           onClick={runCheck}
-          disabled={probe.state === "running" || config === null}
+          disabled={probe.state === "running" || config === null || !config.configured}
         >
           {probe.state === "running" ? (
             <ActivityMotion motion="spin" icon="Spinner" iconClassName="size-3.5" />
@@ -674,13 +691,10 @@ function SettingsStatus() {
           {[
             ["Endpoint", config.baseUrl || "not set"],
             ["Model", config.model || "not set"],
-            ["API key", config.configured ? "set" : "not set"],
+            ["API key", config.apiKeySet ? "set" : "not set"],
             ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
             ["Hold send while deciding", config.holdSend ? "on" : "off"],
-            [
-              "Threshold",
-              `≥ ${percent(config.threshold)} sets the picker (now ${String(values.threshold ?? config.threshold)})`,
-            ],
+            ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
           ].map(([label, value]) => (
             <div key={label} className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0">
               <dt className="text-muted-foreground">{label}</dt>

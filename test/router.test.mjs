@@ -46,6 +46,7 @@ function systemOne(choice, confidence, probabilities) {
 async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, threads = THREADS, respond } = {}) {
   const calls = [];
   const reads = [];
+  const threadCalls = [];
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const body = JSON.parse(init.body);
@@ -78,7 +79,10 @@ async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, th
         },
       },
       threads: {
-        list: async ({ projectId }) => threads[projectId] ?? [],
+        list: async ({ projectId }) => {
+          threadCalls.push(projectId);
+          return threads[projectId] ?? [];
+        },
       },
     },
   });
@@ -86,6 +90,7 @@ async function setup({ settings = {}, projects = PROJECTS, readmes = READMES, th
   return {
     calls,
     reads,
+    threadCalls,
     harness,
     cleanup: () => {
       globalThis.fetch = previousFetch;
@@ -238,7 +243,11 @@ test("config reports settings, setup state and health; a failed route flips heal
   assert.equal(config.threshold, 0.8);
   assert.equal(config.personalProjectId, "proj_personal");
   assert.equal(config.configured, true);
+  assert.equal(config.apiKeySet, true);
   assert.equal(config.health.state, "unknown");
+  // Config must be cheap: no README reads or thread lookups just to render setup/health state.
+  assert.equal(env.reads.length, 0);
+  assert.equal(env.threadCalls.length, 0);
 
   await env.harness.behavior.callRpc("route", { text: "anything" });
   config = await env.harness.behavior.callRpc("config", {});
@@ -260,6 +269,7 @@ test("config reports not configured without an API key and never calls the model
   t.after(() => env.cleanup());
   const config = await env.harness.behavior.callRpc("config", {});
   assert.equal(config.configured, false);
+  assert.equal(config.apiKeySet, false);
   assert.equal(config.autoPick, true);
   assert.equal(env.calls.length, 0);
 });
@@ -344,4 +354,19 @@ test("projectOptions dedupes labels, describes Personal as no-project and surviv
   );
   assert.match(options[0].description, /Files at \/repos\/gogogo/);
   assert.match(options[2].description, /does not work in a project/);
+});
+
+test("a single-option route skips the model and leaves health unknown", async (t) => {
+  const env = await setup({
+    settings: { includePersonal: false },
+    projects: PROJECTS.filter((project) => project.kind === "personal" || project.id === "proj_gogogo"),
+  });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "anything" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(outcome.decision.projectId, "proj_gogogo");
+  assert.equal(outcome.decision.confidence, 1);
+  assert.equal(env.calls.length, 0);
+  const config = await env.harness.behavior.callRpc("config", {});
+  assert.equal(config.health.state, "unknown");
 });

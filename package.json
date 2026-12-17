@@ -11,7 +11,7 @@
   },
   "bb": {
     "name": "Project Router",
-    "description": "Pick the new thread's project from the prompt with a configurable decision model (TypeSafe System One). Turn it on with the folder-search icon in the New thread composer; confident picks set the project picker, low-confidence picks are shown for you to apply. Validate from a shell with `bb project-router route \"<prompt>\"`.",
+    "description": "Pick the new thread's project from the prompt with a configurable System One decision model. Turn it on with the folder-search icon in the New thread composer (or start it on with autoPick); a card above the composer shows the pick, confidence and sends you to settings when the model is missing or failing. Validate from a shell with `bb project-router route`, `catalog` and `check`.",
     "branding": {
       "icon": "FolderSearch"
     },

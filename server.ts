@@ -43,6 +43,7 @@ const configSchema = z.object({
   threshold: z.number(),
   personalProjectId: z.string().nullable(),
   configured: z.boolean(),
+  apiKeySet: z.boolean(),
   health: healthSchema,
   baseUrl: z.string(),
   model: z.string(),
@@ -154,7 +155,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  let catalog: { at: number; signature: string; options: ProjectOption[]; personalId: string | null } | null = null;
+  let catalog: { at: number; signature: string; options: ProjectOption[] } | null = null;
   let catalogBuilding: Promise<ProjectOption[]> | null = null;
   let health: { at: number; error: RouteError | null } | null = null;
 
@@ -224,7 +225,7 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       );
       const options = projectOptions(projects, profiles);
-      catalog = { at: Date.now(), signature, options, personalId: personalProjectId(projects) };
+      catalog = { at: Date.now(), signature, options };
       return options;
     })();
     try {
@@ -238,7 +239,7 @@ export default async function plugin(bb: BbPluginApi) {
     health = { at: Date.now(), error };
   }
 
-  function failureOf(cause: unknown, config: RouterConfig): DecisionFailure {
+  function failureOf(cause: unknown, baseUrl: string): DecisionFailure {
     if (cause instanceof DecisionFailure) return cause;
     if (cause instanceof z.ZodError) {
       return new DecisionFailure("response", "The decision endpoint's answer was not in System One format.");
@@ -247,7 +248,7 @@ export default async function plugin(bb: BbPluginApi) {
       return new DecisionFailure("timeout", "The decision model did not answer within 8 seconds.");
     }
     if (cause instanceof TypeError) {
-      return new DecisionFailure("network", `Could not reach ${config.baseUrl}: ${cause.message}`);
+      return new DecisionFailure("network", `Could not reach ${baseUrl || "the decision endpoint"}: ${cause.message}`);
     }
     const message = cause instanceof Error ? cause.message : String(cause);
     if (/unknown option/i.test(message)) return new DecisionFailure("response", message);
@@ -275,7 +276,7 @@ export default async function plugin(bb: BbPluginApi) {
         signal: AbortSignal.timeout(8000),
       });
     } catch (cause) {
-      throw failureOf(cause, config);
+      throw failureOf(cause, config.baseUrl);
     }
     if (!response.ok) {
       const body = await response.text().catch(() => "");
@@ -313,7 +314,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       config = await routerConfig();
     } catch (cause) {
-      return { status: "error", error: failureOf(cause, rawSettings({})) as RouteError };
+      return { status: "error", error: failureOf(cause, "") as RouteError };
     }
     try {
       const all = await catalogOptions();
@@ -331,7 +332,7 @@ export default async function plugin(bb: BbPluginApi) {
           model: `${config.model} (only one option, model skipped)`,
           latencyMs: 0,
         };
-        recordHealth(null);
+        // The model was skipped, so it proves nothing about the endpoint: leave health as it was.
         return { status: "ok", decision };
       }
       const { payload, latencyMs } = await callDecision(
@@ -345,7 +346,7 @@ export default async function plugin(bb: BbPluginApi) {
       recordHealth(null);
       return { status: "ok", decision };
     } catch (cause) {
-      const failure = failureOf(cause, config);
+      const failure = failureOf(cause, config.baseUrl);
       const error: RouteError = { kind: failure.kind, message: failure.message };
       recordHealth(error);
       return { status: "error", error };
@@ -360,13 +361,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function configView(): Promise<z.infer<typeof configSchema>> {
     // Never requires the API key: the composer and settings must show setup state before any call can be made.
     const config = rawSettings(await settings.get());
-    const options = await catalogOptions().catch(() => []);
+    // Only the project list, not the README/thread catalog: config is fetched on every composer mount and focus.
+    const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
     return {
       autoPick: config.autoPick,
       holdSend: config.holdSend,
       threshold: config.threshold,
-      personalProjectId: catalog?.personalId ?? null,
+      personalProjectId: personalProjectId(projects),
       configured: config.apiKey !== "" && config.baseUrl !== "" && config.model !== "",
+      apiKeySet: config.apiKey !== "",
       health: healthView(),
       baseUrl: config.baseUrl,
       model: config.model,
@@ -392,7 +395,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true, latencyMs, error: null };
     } catch (cause) {
       const config = rawSettings(await settings.get());
-      const failure = failureOf(cause, { ...config, baseUrl: config.baseUrl || "the decision endpoint" } as RouterConfig);
+      const failure = failureOf(cause, config.baseUrl);
       const error: RouteError = { kind: failure.kind, message: failure.message };
       recordHealth(error);
       return { ok: false, latencyMs: null, error };
