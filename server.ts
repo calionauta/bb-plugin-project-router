@@ -1,12 +1,17 @@
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { z } from "zod";
+import { CONFIG_DEFAULTS, CONFIG_KEYS, configWithDefaults, type ConfigKey, type ProjectRouterConfig } from "./lib/config.ts";
 import {
   decisionFromAnswer,
   dedupeOptionLabels,
+  expandThreadMentions,
   localRepoOptions,
   personalProjectId,
   projectOptions,
   systemOneResponseSchema,
+  threadMentionIds,
   type LocalRepo,
   type LocalRepoOption,
   type ProjectOption,
@@ -14,12 +19,14 @@ import {
   type RoutingOption,
 } from "./lib/decision.ts";
 
+
 const localRepoSchema = z.object({
   hostId: z.string(),
   path: z.string(),
   name: z.string(),
   originUrl: z.string().nullable(),
   lastActivityAt: z.string(),
+  summary: z.string().nullable().optional(),
 });
 
 const decisionSchema = z.object({
@@ -65,6 +72,7 @@ const configSchema = z.object({
   holdSend: z.boolean(),
   suggestLocalRepos: z.boolean(),
   threshold: z.number(),
+  debounceMs: z.number(),
   throttleMs: z.number(),
   personalProjectId: z.string().nullable(),
   configured: z.boolean(),
@@ -72,6 +80,19 @@ const configSchema = z.object({
   health: healthSchema,
   baseUrl: z.string(),
   model: z.string(),
+});
+
+const configValuesSchema = z.object({
+  baseUrl: z.string(),
+  model: z.string(),
+  threshold: z.number(),
+  debounceMs: z.number(),
+  throttleMs: z.number(),
+  autoPick: z.boolean(),
+  holdSend: z.boolean(),
+  includePersonal: z.boolean(),
+  suggestLocalRepos: z.boolean(),
+  projectInstructions: z.string(),
 });
 
 const checkSchema = z.object({ ok: z.boolean(), latencyMs: z.number().nullable(), error: routeErrorSchema.nullable() });
@@ -106,6 +127,29 @@ export const rpcContract = defineRpcContract({
     input: z.object({}),
     output: checkSchema,
   },
+  config_get: {
+    input: z.null(),
+    output: z.object({
+      values: configValuesSchema,
+      defaults: configValuesSchema,
+      apiKeySet: z.boolean(),
+    }),
+  },
+  config_save: {
+    input: z.object({
+      values: configValuesSchema,
+      apiKey: z.string().max(4000).nullable().optional(),
+    }),
+    output: z.object({ values: configValuesSchema, apiKeySet: z.boolean() }),
+  },
+  config_reset: {
+    input: z.object({
+      keys: z.array(z.string()).optional(),
+      all: z.boolean().optional(),
+      clearApiKey: z.boolean().optional(),
+    }),
+    output: z.object({ values: configValuesSchema, apiKeySet: z.boolean() }),
+  },
 });
 
 type RouterConfig = {
@@ -113,6 +157,7 @@ type RouterConfig = {
   model: string;
   apiKey: string;
   threshold: number;
+  debounceMs: number;
   includePersonal: boolean;
   throttleMs: number;
   projectInstructions: string;
@@ -133,112 +178,157 @@ class DecisionFailure extends Error {
 const CATALOG_TTL_MS = 10 * 60_000;
 
 export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
-    baseUrl: {
-      type: "string",
-      label: "Decision API base URL",
-      description:
-        "Any endpoint that speaks TypeSafe's System One API (e.g. https://api.typesafe.ai/v1 or your own gateway); the plugin posts to {baseUrl}/systemone.",
-      default: "https://api.typesafe.ai/v1",
-      experimental_schema: z.string().refine(
-        (value) => {
+  const CONFIG_KV_KEY = "config:v1";
+  const SECRET_DIR = bb.storage.experimental_directory();
+  const SECRET_FILE = join(SECRET_DIR, "decision-api-key");
+  let configCache: ProjectRouterConfig = configWithDefaults(null);
+  let decisionApiKeyCache = "";
+
+  async function readStoredSecret(): Promise<string> {
+    try {
+      return (await readFile(SECRET_FILE, "utf8")).trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  }
+
+  async function writeStoredSecret(value: string): Promise<void> {
+    if (value === "") {
+      await rm(SECRET_FILE, { force: true });
+      return;
+    }
+    await mkdir(SECRET_DIR, { recursive: true });
+    await writeFile(SECRET_FILE, value, { mode: 0o600 });
+    await chmod(SECRET_FILE, 0o600);
+  }
+
+  async function reloadConfig(): Promise<ProjectRouterConfig> {
+    const stored = await bb.storage.kv.get<Partial<ProjectRouterConfig>>(CONFIG_KV_KEY);
+    configCache = configWithDefaults(stored);
+    decisionApiKeyCache = await readStoredSecret();
+    return configCache;
+  }
+
+  function configViewValues(config: ProjectRouterConfig = configCache): ProjectRouterConfig {
+    return { ...config };
+  }
+
+  async function readLegacyConfig(): Promise<Partial<ProjectRouterConfig>> {
+    const migrated: Partial<ProjectRouterConfig> = {};
+    const dataDir = resolve(SECRET_DIR, "../../..");
+    try {
+      const { DatabaseSync } = (await import("node:sqlite")) as typeof import("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "bb.db"), { readOnly: true });
+      try {
+        const rows = db
+          .prepare("SELECT key, value FROM plugin_settings WHERE plugin_id = ?")
+          .all(bb.pluginId) as Array<{ key: string; value: string }>;
+        for (const row of rows) {
+          if (!(CONFIG_KEYS as readonly string[]).includes(row.key)) continue;
+          if (row.key === "suggestLocalRepos") continue;
           try {
-            const url = new URL(value);
-            return url.protocol === "http:" || url.protocol === "https:";
+            const parsed = JSON.parse(row.value);
+            if (parsed !== null && parsed !== undefined) (migrated as Record<string, unknown>)[row.key] = parsed;
           } catch {
-            return false;
+            // Ignore a malformed legacy row; the default covers it.
           }
-        },
-        { message: "Must be an http or https URL" },
-      ),
-    },
-    model: {
-      type: "string",
-      label: "Decision model",
-      description: "Model id sent to the System One endpoint, e.g. jev-latest.",
-      default: "jev-latest",
-    },
-    apiKey: {
-      type: "string",
-      label: "Decision API key",
-      description: "Bearer token for the decision endpoint. Stored as a secret.",
-      secret: true,
-    },
-    threshold: {
-      type: "number",
-      label: "Confidence to pick automatically",
-      description: "A decision with confidence >= this value sets the project picker; below it the pick is shown for you to apply.",
-      default: 0.8,
-      experimental_schema: z.number().min(0).max(1),
-    },
-    throttleMs: {
-      type: "number",
-      label: "Routing throttle (ms)",
-      description: "Minimum time between decision model calls while a prompt changes; 3000–120000 ms.",
-      default: 15000,
-      experimental_schema: z.number().int().min(3000).max(120000),
-    },
-    autoPick: {
-      type: "boolean",
-      label: "Run automatically in New thread composers",
-      description:
-        "The composer's Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project; a project you chose yourself is never overwritten, you get a Use button instead.",
-      default: false,
-    },
-    holdSend: {
-      type: "boolean",
-      label: "Hold sending until the project is picked",
-      description:
-        "While a new-thread prompt is being matched to a project, Enter and the send button wait (about a second) so the thread starts in the picked project.",
-      default: true,
-    },
-    includePersonal: {
-      type: "boolean",
-      label: "Offer “Don't work in a project” as an option",
-      description: "Lets the decision model pick the Personal project when no project fits the prompt.",
-      default: true,
-    },
-    suggestLocalRepos: {
-      type: "boolean",
-      label: "Suggest local repos that aren't projects yet",
-      description:
-        "Also considers recent git repositories on this machine that are not in bb. Their name, git remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click.",
-      default: false,
-    },
-    projectInstructions: {
-      type: "string",
-      label: "Extra routing instructions",
-      description: "Appended to the model's instructions, in plain English.",
-      default: "",
-      experimental_multiline: true,
-    },
-  });
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      // Fresh install or an older host without node:sqlite — nothing to migrate.
+    }
+    for (const name of ["apiKey", "decisionApiKey"]) {
+      try {
+        const legacyKey = (await readFile(join(dataDir, "plugins", bb.pluginId, "secrets", name), "utf8")).trim();
+        if (legacyKey !== "") await writeStoredSecret(legacyKey);
+      } catch {
+        // No legacy secret under this name.
+      }
+    }
+    return migrated;
+  }
+
+  async function initConfig(): Promise<void> {
+    const stored = await bb.storage.kv.get<Partial<ProjectRouterConfig>>(CONFIG_KV_KEY);
+    if (stored === undefined) {
+      await bb.storage.kv.set(CONFIG_KV_KEY, await readLegacyConfig());
+    }
+    await reloadConfig();
+  }
+
+  await initConfig();
+
+  function validateConfigValues(values: ProjectRouterConfig): string | null {
+    try {
+      const url = new URL(values.baseUrl);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "Decision base URL must use http or https.";
+    } catch {
+      return "Decision base URL must be a valid URL.";
+    }
+    if (values.model.trim() === "") return "Decision model must not be empty.";
+    if (!(values.threshold >= 0 && values.threshold <= 1)) return "Confidence threshold must be between 0 and 1.";
+    if (!(values.debounceMs >= 150 && values.debounceMs <= 5000)) return "Debounce must be between 150 and 5000 ms.";
+    if (!(values.throttleMs >= 3000 && values.throttleMs <= 120000)) return "Routing throttle must be between 3000 and 120000 ms.";
+    if (JSON.stringify(values).length > 240000) return "Configuration is too large (max 240 KB).";
+    return null;
+  }
+
+  async function saveConfig(values: ProjectRouterConfig, apiKey?: string | null) {
+    const normalized = configWithDefaults(values);
+    const problem = validateConfigValues(normalized);
+    if (problem !== null) throw new Error(problem);
+    await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
+    configCache = normalized;
+    if (apiKey !== undefined) {
+      decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
+      await writeStoredSecret(decisionApiKeyCache);
+    }
+    return { values: configViewValues(), apiKeySet: decisionApiKeyCache !== "" };
+  }
+
+  async function resetConfig(args: { keys?: string[]; all?: boolean; clearApiKey?: boolean }) {
+    const next: ProjectRouterConfig = { ...configCache };
+    const keys = args.all === true ? CONFIG_KEYS : ((args.keys ?? []) as ConfigKey[]);
+    for (const key of keys) {
+      if (Object.hasOwn(CONFIG_DEFAULTS, key)) {
+        (next as unknown as Record<string, unknown>)[key] = CONFIG_DEFAULTS[key];
+      }
+    }
+    return saveConfig(next, args.clearApiKey === true ? null : undefined);
+  }
 
   let catalog: { at: number; signature: string; options: ProjectOption[] } | null = null;
   let catalogBuilding: Promise<ProjectOption[]> | null = null;
   let health: { at: number; error: RouteError | null } | null = null;
   const localReposCache = new Map<string, { at: number; options: LocalRepoOption[] }>();
 
-  function rawSettings(values: Record<string, string | number | boolean | undefined>) {
-    const baseUrl = String(values.baseUrl ?? "").trim().replace(/\/+$/, "");
-    const model = String(values.model ?? "").trim();
-    const apiKey = typeof values.apiKey === "string" ? values.apiKey.trim() : "";
+  function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, number));
+  }
+
+  function rawSettings(config: ProjectRouterConfig = configCache, apiKey: string = decisionApiKeyCache): RouterConfig {
     return {
-      baseUrl,
-      model,
-      apiKey,
-      threshold: Number(values.threshold ?? 0.8),
-      throttleMs: Number(values.throttleMs ?? 15000),
-      includePersonal: values.includePersonal !== false,
-      projectInstructions: String(values.projectInstructions ?? "").trim(),
-      autoPick: values.autoPick === true,
-      holdSend: values.holdSend !== false,
-      suggestLocalRepos: values.suggestLocalRepos === true,
+      baseUrl: String(config.baseUrl ?? "").trim().replace(/\/+$/, ""),
+      model: String(config.model ?? "").trim(),
+      apiKey: apiKey.trim(),
+      threshold: clampNumber(config.threshold, 0, 1, CONFIG_DEFAULTS.threshold),
+      debounceMs: Math.round(clampNumber(config.debounceMs, 150, 5000, CONFIG_DEFAULTS.debounceMs)),
+      throttleMs: Math.round(clampNumber(config.throttleMs, 3000, 120000, CONFIG_DEFAULTS.throttleMs)),
+      includePersonal: config.includePersonal !== false,
+      projectInstructions: String(config.projectInstructions ?? "").trim(),
+      autoPick: config.autoPick === true,
+      holdSend: config.holdSend !== false,
+      suggestLocalRepos: config.suggestLocalRepos === true,
     };
   }
 
   async function routerConfig(): Promise<RouterConfig> {
-    const config = rawSettings(await settings.get());
+    const config = rawSettings();
     if (config.apiKey === "") {
       throw new DecisionFailure("setup", "The decision API key is not set.");
     }
@@ -387,8 +477,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (response.status === 401 || response.status === 403) {
         throw new DecisionFailure("auth", `The decision endpoint rejected the API key (HTTP ${response.status}).`);
       }
-      if (response.status === 402 || response.status === 429) {
-        throw new DecisionFailure("quota", `The decision endpoint has no quota left or is rate limited (HTTP ${response.status}).`);
+      if (
+        response.status === 402 ||
+        response.status === 429 ||
+        /insufficient (credits|quota)|quota (left|exceeded)|credit balance/i.test(body)
+      ) {
+        throw new DecisionFailure(
+          "quota",
+          `The decision endpoint has no quota/credits left or is rate limited (HTTP ${response.status})${detail ? " — top up the account or switch keys." : "."}`,
+        );
       }
       throw new DecisionFailure(response.status >= 500 ? "server" : "endpoint", `The decision endpoint returned HTTP ${response.status}${detail}`);
     }
@@ -415,6 +512,36 @@ export default async function plugin(bb: BbPluginApi) {
       .join(" ");
   }
 
+  async function repoOptionsForHost(config: RouterConfig, hostId: string | null): Promise<LocalRepoOption[]> {
+    if (hostId === null || !config.suggestLocalRepos) return [];
+    try {
+      return await localRepoOptionsForHost(hostId);
+    } catch {
+      // Local discovery is best effort: an offline host or failed scan leaves the project choices intact.
+      return [];
+    }
+  }
+
+  // The composer sends thread mentions as `@thread:<id>`. Resolve each to the
+  // title the human sees so the model keeps the strongest signal in the prompt.
+  // Best effort: an unresolved mention keeps its raw token.
+  async function expandMentions(text: string): Promise<string> {
+    const threadIds = threadMentionIds(text);
+    if (threadIds.length === 0) return text;
+    try {
+      const resolved = await bb.sdk.threads.resolveMentions({ threadIds });
+      return expandThreadMentions(
+        text,
+        new Map(resolved.map((mention) => [mention.threadId, mention.label])),
+      );
+    } catch (error) {
+      bb.log.warn(
+        `thread mention resolve failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return text;
+    }
+  }
+
   async function routeText(
     text: string,
     context: { hostId?: string; projectId?: string } = {},
@@ -432,10 +559,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (config.suggestLocalRepos) {
         try {
           const hostId = await resolveHostId(context.hostId, context.projectId);
-          if (hostId !== null) {
-            const local = await localRepoOptionsForHost(hostId);
-            if (local.length > 0) options = dedupeOptionLabels([...projects, ...local]);
-          }
+          const repoOptions = await repoOptionsForHost(config, hostId);
+          if (repoOptions.length > 0) options = dedupeOptionLabels([...projects, ...repoOptions]);
         } catch {
           // Local discovery is best effort: an offline host or failed scan leaves the project choices intact.
         }
@@ -459,10 +584,11 @@ export default async function plugin(bb: BbPluginApi) {
         // The model was skipped, so it proves nothing about the endpoint: leave health as it was.
         return { status: "ok", decision };
       }
+      const prompt = await expandMentions(text);
       const { payload, latencyMs } = await callDecision(
         config,
         options,
-        { prompt: text.slice(0, 4000) },
+        { prompt: prompt.slice(0, 4000) },
         instructionsFor(config, hasLocalRepos),
       );
       const parsed = systemOneResponseSchema.parse(payload);
@@ -484,13 +610,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function configView(): Promise<z.infer<typeof configSchema>> {
     // Never requires the API key: the composer and settings must show setup state before any call can be made.
-    const config = rawSettings(await settings.get());
+    const config = rawSettings();
     // Only the project list, not the README/thread catalog: config is fetched on every composer mount and focus.
     const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
     return {
       autoPick: config.autoPick,
       holdSend: config.holdSend,
       threshold: config.threshold,
+      debounceMs: config.debounceMs,
       throttleMs: config.throttleMs,
       personalProjectId: personalProjectId(projects),
       configured: config.apiKey !== "" && config.baseUrl !== "" && config.model !== "",
@@ -534,7 +661,7 @@ export default async function plugin(bb: BbPluginApi) {
       recordHealth(null);
       return { ok: true, latencyMs, error: null };
     } catch (cause) {
-      const config = rawSettings(await settings.get());
+      const config = rawSettings();
       const failure = failureOf(cause, config.baseUrl);
       const error: RouteError = { kind: failure.kind, message: failure.message };
       recordHealth(error);
@@ -547,6 +674,13 @@ export default async function plugin(bb: BbPluginApi) {
     createProject: async (input) => createProjectFromRepo(input),
     config: async () => configView(),
     check: async () => checkModel(),
+    config_get: async () => ({
+      values: configViewValues(),
+      defaults: { ...CONFIG_DEFAULTS },
+      apiKeySet: decisionApiKeyCache !== "",
+    }),
+    config_save: async ({ values, apiKey }) => saveConfig(values, apiKey),
+    config_reset: async (args) => resetConfig(args),
   });
 
   const cli = defineCli({
@@ -596,14 +730,12 @@ export default async function plugin(bb: BbPluginApi) {
         },
         run: async (input) => {
           let options: RoutingOption[] = await catalogOptions();
-          const config = rawSettings(await settings.get());
+          const config = rawSettings();
           if (config.suggestLocalRepos) {
             try {
               const hostId = await resolveHostId(undefined, undefined);
-              if (hostId !== null) {
-                const local = await localRepoOptionsForHost(hostId);
-                if (local.length > 0) options = dedupeOptionLabels([...options, ...local]);
-              }
+              const repoOptions = await repoOptionsForHost(config, hostId);
+              if (repoOptions.length > 0) options = dedupeOptionLabels([...options, ...repoOptions]);
             } catch {
               // Catalog still lists projects when local discovery fails.
             }

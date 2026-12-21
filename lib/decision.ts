@@ -139,6 +139,22 @@ export function isGitHubRemote(originUrl: string | null | undefined): boolean {
   return originUrl != null && /(^|[@/.-])github\.com[:/]/i.test(originUrl);
 }
 
+/** Thread ids in `@thread:<id>` mention tokens, unique in order of appearance. */
+export function threadMentionIds(text: string): string[] {
+  return [...new Set([...text.matchAll(/@thread:([A-Za-z0-9_-]+)/g)].map((match) => match[1]!))];
+}
+
+/**
+ * Replace `@thread:<id>` tokens whose label resolved with `@<label>`; unknown
+ * tokens stay as they came. The model never sees thread ids, only this text.
+ */
+export function expandThreadMentions(text: string, labels: ReadonlyMap<string, string>): string {
+  return text.replace(/@thread:([A-Za-z0-9_-]+)/g, (token, id: string) => {
+    const label = labels.get(id)?.trim();
+    return label ? `@${label}` : token;
+  });
+}
+
 /** The System One response for our one choice question, by label. */
 export const systemOneResponseSchema = z.object({
   answers: z.object({

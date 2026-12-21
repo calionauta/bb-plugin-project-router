@@ -1,18 +1,18 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { definePluginApp, useBbNavigate, useComposer, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { definePluginApp, useBbNavigate, useComposer, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
+import { ProjectRouterConfig } from "@/components/project-router-config";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { PhaseRing } from "@/components/ui/phase-ring";
 import { TooltipContent, TooltipProvider, TooltipRoot, TooltipTrigger } from "@/components/ui/tooltip";
+import { routeErrorCopy as errorCopy, type RouteError } from "@/lib/error-copy";
 import { cn, routeDelayMs } from "@/lib/utils";
 
 type Rpc = ReturnType<typeof useRpc<typeof rpcContract>>;
 
-type ErrorKind = "setup" | "auth" | "quota" | "timeout" | "network" | "endpoint" | "server" | "response" | "unknown";
-type RouteError = { kind: ErrorKind; message: string };
 type LocalRepo = {
   hostId: string;
   path: string;
@@ -51,6 +51,7 @@ type PluginConfig = {
   holdSend: boolean;
   suggestLocalRepos: boolean;
   threshold: number;
+  debounceMs: number;
   throttleMs: number;
   personalProjectId: string | null;
   configured: boolean;
@@ -144,38 +145,6 @@ function refreshConfig(rpc: Rpc) {
     .finally(() => {
       configRequest = null;
     });
-}
-
-function errorCopy(error: RouteError): { title: string; hint: string } {
-  switch (error.kind) {
-    case "auth":
-      return {
-        title: "The decision endpoint rejected the API key",
-        hint: "Update the Decision API key in Settings → Project Router.",
-      };
-    case "quota":
-      return {
-        title: "The decision model has no quota left",
-        hint: "Top up the account or switch keys, then press Retry.",
-      };
-    case "timeout":
-      return { title: "The decision model didn't answer in time", hint: "Retry; the endpoint may be busy." };
-    case "network":
-      return { title: "Couldn't reach the decision endpoint", hint: "Check the base URL and that the gateway is running." };
-    case "setup":
-      return { title: "Project Router needs setup", hint: "Add the decision model in Settings → Project Router." };
-    case "endpoint":
-      return { title: "The decision endpoint refused the request", hint: "Check the base URL and model id in Settings." };
-    case "server":
-      return { title: "The decision endpoint failed", hint: "Retry in a moment." };
-    case "response":
-      return {
-        title: "The decision answer wasn't readable",
-        hint: "Check that the endpoint speaks System One and the model id exists.",
-      };
-    default:
-      return { title: "Project Router failed", hint: "Retry, or check the settings." };
-  }
 }
 
 function percent(value: number): string {
@@ -274,37 +243,56 @@ function BannerCard({
   );
 }
 
-const ROUTE_DEBOUNCE_MS = 350;
+const ROUTE_DEBOUNCE_MS = 3000;
 
 function RouterToggle() {
   const composer = useComposer();
+  const rpc = useRpc<typeof rpcContract>();
   const key = composer.key;
   const entry = useLiveEntry(key);
   const config = useConfig();
+  useEffect(() => {
+    refreshConfig(rpc);
+  }, [rpc]);
   const configured = config?.configured === true;
-  const enabled = configured && entry.enabled;
-  const pauseMs = entry.phaseDurationMs > 0 ? entry.phaseDurationMs : ROUTE_DEBOUNCE_MS;
+  const healthError = config?.health.state === "error" ? config.health.error : null;
+  const usable = configured && healthError === null;
+  const enabled = usable && entry.enabled;
+  const problem = healthError === null ? null : errorCopy(healthError);
+  const debounceMs = config?.debounceMs ?? ROUTE_DEBOUNCE_MS;
+  const pauseMs = entry.phaseDurationMs > 0 ? entry.phaseDurationMs : debounceMs;
   const seconds = Math.round(pauseMs / 100) / 10;
-  const throttled = pauseMs > ROUTE_DEBOUNCE_MS;
-  const title = `Project Router — ${
-    config === null ? "loading" : !configured ? "not set up" : enabled ? "on" : "off"
-  }`;
-  const description =
+  const throttled = pauseMs > debounceMs;
+  const state =
     config === null
-      ? "Loading its settings…"
+      ? "Loading"
       : !configured
-        ? "Add a decision model in settings."
-        : !enabled
-          ? "Click to pick this thread's project from the prompt."
-          : "Picks this thread's project from the prompt. Click to mute for this composer.";
+        ? "Not set up"
+        : healthError !== null
+          ? "Unavailable"
+          : enabled
+            ? "On"
+            : "Off";
+  const summary =
+    config === null
+      ? "Reading settings…"
+      : !configured
+        ? "Add a decision model to route new threads automatically."
+        : healthError !== null
+          ? "Routing is paused until the decision model works again."
+          : !enabled
+            ? "Paused for this composer. Click to turn back on."
+            : "Picks the project from your prompt. Click to pause.";
+  const title = `Project Router — ${state.toLowerCase()}`;
+  const description = summary;
   let status: string | null = null;
   if (enabled && entry.phase !== null) {
     status =
       entry.phase === "waiting"
         ? throttled
-          ? `Routing throttle cooldown — the ring fills over ${seconds} s until the next decision check can start. Sending waits.`
-          : `Waiting for a typing pause — the ring fills over ${seconds} s until routing starts. Sending waits.`
-        : "Asking the decision model which project fits… The ring spins while the answer is pending; sending waits until the picker is set.";
+          ? `Cooldown — next check in ${seconds} s.`
+          : `Waiting for a typing pause — checking in ${seconds} s.`
+        : "Checking which project fits the prompt…";
   }
   const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
   return (
@@ -319,8 +307,13 @@ function RouterToggle() {
               aria-label={label}
               aria-pressed={enabled}
               aria-busy={enabled && entry.phase !== null}
-              disabled={!configured}
-              className={cn("relative size-8 text-muted-foreground", enabled && "text-foreground")}
+              disabled={!usable}
+              className={cn(
+                "relative size-8 text-muted-foreground transition-colors",
+                enabled && "text-foreground",
+                !usable &&
+                  "border border-dashed border-border bg-muted/40 text-muted-foreground/70 disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-100",
+              )}
               onClick={() => {
                 const next = !entryOf(key).enabled;
                 patch(
@@ -353,20 +346,41 @@ function RouterToggle() {
                 />
               ) : null}
               <Icon name="FolderSearch" className="size-4" />
+              {!usable && healthError !== null ? (
+                <span
+                  aria-hidden
+                  className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-destructive"
+                />
+              ) : null}
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent side="top" className="max-w-[19rem] p-2.5">
-          <div className="space-y-1.5">
-            <div>
-              <div className="font-medium text-foreground">{title}</div>
-              <div className="mt-0.5 text-muted-foreground">{description}</div>
+        <TooltipContent
+          side="top"
+          className="p-2.5"
+          style={{ maxWidth: "min(17rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
+        >
+          <div className="space-y-1.5 text-xs leading-relaxed">
+            <div className="flex items-center gap-2">
+              <span
+                aria-hidden
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
+              />
+              <span className="font-medium text-foreground">Project Router</span>
+              <span className="ml-auto rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                {state}
+              </span>
             </div>
-            {status === null ? null : (
-              <div className="space-y-0.5 border-t border-border pt-1.5">
-                <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Now</div>
-                <div className="text-foreground/90">{status}</div>
+            <p className="text-muted-foreground">{summary}</p>
+            {healthError === null || problem === null ? null : (
+              <div className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1.5">
+                <p className="font-medium text-destructive">{problem.title}</p>
+                <p className="mt-0.5 text-muted-foreground">{problem.hint}</p>
               </div>
+            )}
+            {status === null ? null : (
+              <p className="border-t border-border pt-1.5 text-muted-foreground">{status}</p>
             )}
           </div>
         </TooltipContent>
@@ -604,6 +618,7 @@ function RouterBanner() {
   const key = composer.key;
   const entry = useLiveEntry(key);
   const config = useConfig();
+  const debounceMs = config?.debounceMs ?? ROUTE_DEBOUNCE_MS;
   const scope = composer.scope;
   const isNewThread = scope.kind === "new-thread";
   const text = composer.text.trim();
@@ -740,7 +755,7 @@ function RouterBanner() {
       now: Date.now(),
       lastStartedAt: entryOf(key).lastRouteAt,
       throttleMs: config?.throttleMs ?? 15000,
-      debounceMs: ROUTE_DEBOUNCE_MS,
+      debounceMs,
     });
     patch(key, {
       pendingText: text,
@@ -760,7 +775,7 @@ function RouterBanner() {
         patch(key, { phase: null, phaseStartedAt: 0, phaseDurationMs: 0, pendingText: null });
       }
     };
-  }, [config?.throttleMs, configured, entry.enabled, isNewThread, key, route, text]);
+  }, [config?.throttleMs, configured, debounceMs, entry.enabled, isNewThread, key, route, text]);
 
   const holding =
     configured && isNewThread && entry.enabled && (config?.holdSend ?? true) && text !== "" && (entry.pendingText !== null || entry.settledText !== text);
@@ -817,7 +832,7 @@ function RouterBanner() {
       button.style.cursor = "not-allowed";
       button.title =
         entry.phase === "waiting"
-          ? entry.phaseDurationMs > ROUTE_DEBOUNCE_MS
+          ? entry.phaseDurationMs > debounceMs
             ? "Waiting for the routing throttle before Project Router asks the decision model — sending waits"
             : "Waiting for a typing pause before Project Router asks the decision model — sending waits"
           : "Asking the decision model which project fits — sending waits for the answer";
@@ -829,7 +844,7 @@ function RouterBanner() {
       button.style.cursor = previousCursor;
       button.title = previousTitle;
     };
-  }, [entry.phase, holding]);
+  }, [debounceMs, entry.phase, holding]);
 
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
@@ -976,7 +991,7 @@ function RouterBanner() {
     if (entry.pendingText !== null) {
       content =
         entry.phase === "waiting" ? (
-          entry.phaseDurationMs > ROUTE_DEBOUNCE_MS ? (
+          entry.phaseDurationMs > debounceMs ? (
             <BannerCard
               icon={<Icon name="Clock" className="size-4" />}
               title="Waiting for the routing throttle…"
@@ -1060,156 +1075,6 @@ function RouterBanner() {
   return <div ref={rootRef}>{content}</div>;
 }
 
-function SettingsStatus() {
-  const rpc = useRpc<typeof rpcContract>();
-  const settings = useSettings();
-  const [config, setConfig] = useState<PluginConfig | null>(null);
-  const [probe, setProbe] = useState<
-    { state: "idle" } | { state: "running" } | { state: "done"; ok: boolean; latencyMs: number | null; error: RouteError | null }
-  >({ state: "idle" });
-
-  const load = useCallback(() => {
-    void rpc.call("config", {}).then(
-      (next) => setConfig(next as PluginConfig),
-      () => {},
-    );
-  }, [rpc]);
-
-  // Re-read the status whenever a setting changes above, and drop a stale probe result.
-  const settingsKey = JSON.stringify(settings.values ?? {});
-  useEffect(() => {
-    setProbe({ state: "idle" });
-    load();
-  }, [load, settingsKey]);
-  useEffect(() => {
-    window.addEventListener("focus", load);
-    // Secret settings are not in useSettings().values, so poll while this page is open to catch saved keys.
-    const timer = window.setInterval(load, 2500);
-    return () => {
-      window.removeEventListener("focus", load);
-      window.clearInterval(timer);
-    };
-  }, [load]);
-
-  const runCheck = () => {
-    setProbe({ state: "running" });
-    void rpc.call("check", {}).then(
-      (result) => {
-        setProbe({ state: "done", ok: result.ok, latencyMs: result.latencyMs, error: result.error as RouteError | null });
-        load();
-      },
-      (cause: unknown) => {
-        setProbe({
-          state: "done",
-          ok: false,
-          latencyMs: null,
-          error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
-        });
-        load();
-      },
-    );
-  };
-
-  const failingError =
-    probe.state === "done" && !probe.ok
-      ? probe.error
-      : config?.health.state === "error" && config.health.error !== null && probe.state === "idle"
-        ? config.health.error
-        : null;
-
-  return (
-    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">Connection</span>
-            {config === null ? null : !config.configured ? (
-              <Badge variant="outline">Not set up</Badge>
-            ) : config.health.state === "error" ? (
-              <Badge variant="destructive" className="gap-1">
-                <Icon name="AlertCircle" className="size-3" />
-                Failing
-              </Badge>
-            ) : config.health.state === "ok" ? (
-              <Badge variant="secondary" className="gap-1">
-                <Icon name="CircleCheck" className="size-3" />
-                Connected
-              </Badge>
-            ) : (
-              <Badge variant="outline">Not tested yet</Badge>
-            )}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {config === null
-              ? "Reading the plugin configuration…"
-              : !config.configured
-                ? "Set the Decision API key below to start picking projects from prompts."
-                : config.health.state === "ok"
-                  ? `Last answer ${ageLabel(config.health.checkedAt)}.`
-                  : config.health.state === "error"
-                    ? `Last attempt failed ${ageLabel(config.health.checkedAt)}.`
-                    : "Press Test decision model to check the endpoint, model and key."}
-          </p>
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={runCheck}
-          disabled={probe.state === "running" || config === null || !config.configured}
-        >
-          {probe.state === "running" ? (
-            <ActivityMotion motion="spin" icon="Spinner" iconClassName="size-3.5" />
-          ) : (
-            <Icon name="ArrowReloadHorizontal" className="size-3.5" />
-          )}
-          Test decision model
-        </Button>
-      </div>
-
-      {config === null ? null : (
-        <dl className="grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2">
-          {[
-            ["Endpoint", config.baseUrl || "not set"],
-            ["Model", config.model || "not set"],
-            ["API key", config.apiKeySet ? "set" : "not set"],
-            ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
-            ["Hold send while deciding", config.holdSend ? "on" : "off"],
-            ["Suggest local repos not in bb", config.suggestLocalRepos ? "on" : "off"],
-            ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
-            ["Routing throttle", `${config.throttleMs} ms`],
-          ].map(([label, value]) => (
-            <div key={label} className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0">
-              <dt className="text-muted-foreground">{label}</dt>
-              <dd className="truncate font-mono text-[11px] text-foreground" title={value}>
-                {value}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
-
-      {probe.state === "done" && probe.ok ? (
-        <div className="flex items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-xs text-foreground">
-          <Icon name="CircleCheck" className="size-4 text-primary" />
-          Decision model answered in {probe.latencyMs} ms.
-        </div>
-      ) : null}
-
-      {failingError === null ? null : (
-        <div className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2">
-          <div className="flex items-center gap-2 text-xs font-medium text-destructive">
-            <Icon name="AlertCircle" className="size-4" />
-            {errorCopy(failingError).title}
-          </div>
-          <p className="text-xs text-muted-foreground">{errorCopy(failingError).hint}</p>
-          <p className="font-mono text-[11px] text-muted-foreground">{failingError.message}</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "project-router",
@@ -1218,9 +1083,9 @@ export default definePluginApp((app) => {
     banners: [{ id: "pick", chrome: "bare", component: RouterBanner }],
   });
   app.slots.settingsSection({
-    id: "status",
-    title: "Decision model status",
-    description: "Checks the endpoint, model and API key used to pick a project from the prompt.",
-    component: SettingsStatus,
+    id: "config",
+    title: "Project Router settings",
+    description: "Configure project routing, the decision model, and debounce and routing throttle timings.",
+    component: ProjectRouterConfig,
   });
 });

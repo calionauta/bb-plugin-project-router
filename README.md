@@ -21,24 +21,23 @@ Then open Settings → Project Router and set the decision endpoint, model and A
 | --- | --- | --- |
 | `baseUrl` | `https://api.typesafe.ai/v1` | Any endpoint that speaks TypeSafe's System One API, including your own gateway; the plugin POSTs to `{baseUrl}/systemone`. |
 | `model` | `jev-latest` | Decision model id. |
-| `apiKey` | — | Bearer key. Stored as a BB plugin secret (a mode-0600 file in the plugin's secrets folder, never in `bb.db` and never sent to the UI). |
+| `apiKey` | — | Bearer key. Stored as a mode-0600 file in the plugin's stored files folder, never in `bb.db` and never sent to the UI. |
 | `threshold` | `0.8` | Confidence needed to set the project picker automatically; below it the top two projects (and up to two local repos) are offered as buttons. |
+| `debounceMs` | `3000` | Pause after you stop typing before checking the composer prompt (`150`–`5000` ms). Same default as Orchestrate's decision model. |
 | `throttleMs` | `15000` | Minimum time between decision model calls while a prompt changes (`3000`–`120000` ms); the typing pause still applies, and the ring fills over the longer wait. |
 | `autoPick` | `false` | The composer's toggle starts on, so routing runs without clicking the folder-search icon. |
-| `holdSend` | `true` | While the draft's project is being decided (~1 s), Enter and the send button wait and the send button dims. |
+| `holdSend` | `true` | While the draft's project is being decided, Enter and the send button wait and the send button dims. |
 | `includePersonal` | `true` | Offer “Personal” (Don't work in a project) as a choice. |
-| `suggestLocalRepos` | `false` | Also consider recent git repos on this machine that aren't BB projects yet. Their name, remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click. |
+| `suggestLocalRepos` | `true` | Also consider recent git repos on this machine that aren't BB projects yet. Their name, remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click. |
 | `projectInstructions` | `""` | Extra sentences appended to the routing instructions. |
 
-`bb plugin config project-router set <key> <value>` changes the same settings from a shell.
-
-The plugin settings page also has a **Connection** section: Connected / Failing / Not set up / Not tested yet, the age of the last answer or failed attempt, the endpoint, model, whether a key is set, the threshold, the routing throttle, the auto-pick, hold-send and local-repo switches, plus a **Test decision model** button that probes the endpoint and reports latency or a typed error (`setup`, `auth`, `quota`, `timeout`, `network`, `endpoint`, `server`, `response`, `unknown`).
+The plugin settings page is a custom tabbed form like Orchestrate's: **General** for switches and **Decision model** for the connection status, endpoint, model, key, threshold, debounce, routing throttle and extra instructions. Save and reset from there.
 
 ## Use
 
 - **Toggle**: the folder-search icon in the New thread composer's action row. While a draft waits for the typing pause a ring around it fills; it then spins while the decision model is being asked, and the same state shows in the card above the composer. Its tooltip separates the toggle state/action from a **Now** block for the active wait or in-flight request; it is disabled with an explanation when the decision model is not set up. With `autoPick` on, it starts on.
 - **As you type**: the card above the composer first says *Waiting for a typing pause…* (or *Waiting for the routing throttle…* while the `throttleMs` cooldown runs; sending waits), then *Asking the decision model which project fits…* with a spinner and a disabled send button explaining the wait. At or above the threshold the picker is set automatically and the card says *Project set to <project>* with *Selected automatically · <confidence> ≥ <threshold> threshold · <latency>* and **Change project…** / **Clear project** actions. Changing the picker yourself (or clicking **Clear project**) dismisses the card while the prompt stays the same; editing the prompt routes again. If the composer refuses the pick, the card falls back to *Looks like <project>* + **Use <project>**. Below the threshold it says *Not sure which project* and offers the top two projects as **Use …** buttons with percentage badges.
-- **Repos not in BB yet** (with `suggestLocalRepos` on, in Settings or `bb plugin config project-router set suggestLocalRepos true`): when a prompt matches a recent git repo on the thread's machine that isn't a project, the card shows it with a **GitHub** badge and icon (when the remote is GitHub) and **Not in bb yet**. A candidate repo is never applied automatically: clicking **Add <repo> as a project…** opens an inline name field and **Create project & use**, which creates the project for that folder and sets the picker (retrying until the composer has the new project). At most two local candidates appear in the *Not sure* card.
+- **Repos not in BB yet** (with `suggestLocalRepos` on by default; turn it off in Settings): when a prompt matches a recent git repo on the thread's machine that isn't a project, the card shows it with a **GitHub** badge and icon (when the remote is GitHub) and **Not in bb yet**. A candidate repo is never applied automatically: clicking **Add <repo> as a project…** opens an inline name field and **Create project & use**, which creates the project for that folder and sets the picker (retrying until the composer has the new project). At most two local candidates appear in the *Not sure* card.
 
 ![Project Router suggesting notes-vault, a GitHub repo not in BB yet](screenshots/local-repo.png)
 - **Failures**: the card explains what broke in plain words (e.g. *The decision endpoint rejected the API key*) with a hint, the technical message, **Retry** and, when it helps, **Open settings**.

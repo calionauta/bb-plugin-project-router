@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { dedupeOptionLabels, localRepoOptions, projectOptions, readmeSummary } from "../lib/decision.ts";
@@ -71,6 +74,8 @@ async function setup({
   hosts,
   discovered,
   createProject,
+  mentions = {},
+  mentionError,
 } = {}) {
   const calls = [];
   const reads = [];
@@ -78,6 +83,7 @@ async function setup({
   const discoverCalls = [];
   const createdProjects = [];
   const threadCalls = [];
+  const mentionCalls = [];
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const body = JSON.parse(init.body);
@@ -85,21 +91,24 @@ async function setup({
     if (respond) return respond(String(url), init);
     return systemOne("gogogo", 0.93, { gogogo: 0.93, "server-admin": 0.07, Personal: 0 });
   };
+  const dataDir = mkdtempSync(join(tmpdir(), "project-router-test-"));
+  const merged = {
+    baseUrl: "http://decision.test/typesafe/v1",
+    model: "jev-latest",
+    apiKey: "secret-key",
+    threshold: 0.8,
+    debounceMs: 3000,
+    throttleMs: 15000,
+    includePersonal: true,
+    autoPick: false,
+    holdSend: true,
+    suggestLocalRepos: true,
+    projectInstructions: "Prefer the repo the prompt names.",
+    ...settings,
+  };
   const { bb, harness } = createFakePluginHost({
     pluginId: "project-router",
-    settings: {
-      baseUrl: "http://decision.test/typesafe/v1",
-      model: "jev-latest",
-      apiKey: "secret-key",
-      threshold: 0.8,
-      throttleMs: 15000,
-      includePersonal: true,
-      autoPick: false,
-      holdSend: true,
-      suggestLocalRepos: false,
-      projectInstructions: "Prefer the repo the prompt names.",
-      ...settings,
-    },
+    dataDir,
     sdk: {
       projects: {
         list: async (args) => projects.filter((project) => args?.includePersonal === true || project.kind !== "personal"),
@@ -111,7 +120,7 @@ async function setup({
             name: args.name,
             kind: "standard",
             gitRemoteUrl: null,
-            sources: [{ path: args.source.path, isDefault: true, hostId: args.source.hostId }],
+            sources: [{ path: args.source.path ?? args.source.remoteUrl ?? "", isDefault: true, hostId: args.source.hostId }],
           };
         },
       },
@@ -141,9 +150,23 @@ async function setup({
           threadCalls.push(projectId);
           return threads[projectId] ?? [];
         },
+        resolveMentions: async ({ threadIds }) => {
+          mentionCalls.push(threadIds);
+          if (mentionError instanceof Error) throw mentionError;
+          return threadIds
+            .filter((threadId) => threadId in mentions)
+            .map((threadId) => ({ threadId, label: mentions[threadId], projectId: "proj_gogogo" }));
+        },
       },
     },
   });
+  const { apiKey, ...configValues } = merged;
+  await bb.storage.kv.set("config:v1", configValues);
+  if (apiKey !== "") {
+    const dir = bb.storage.experimental_directory();
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "decision-api-key"), apiKey, { mode: 0o600 });
+  }
   await plugin(bb);
   return {
     calls,
@@ -152,9 +175,11 @@ async function setup({
     discoverCalls,
     createdProjects,
     threadCalls,
+    mentionCalls,
     harness,
     cleanup: () => {
       globalThis.fetch = previousFetch;
+      rmSync(dataDir, { recursive: true, force: true });
     },
   };
 }
@@ -423,8 +448,19 @@ test("CLI check reports the answer latency", async (t) => {
   assert.match(out.stdout, /Decision model answered in \d+ ms/);
 });
 
-test("suggestLocalRepos is off by default and never scans the host", async (t) => {
-  const env = await setup({ discovered: LOCAL_REPOS });
+test("config defaults match Orchestrate's time settings and enable local repo search", async (t) => {
+  const env = await setup();
+  t.after(() => env.cleanup());
+  const config = await env.harness.behavior.callRpc("config_get", null);
+  assert.equal(config.defaults.debounceMs, 3000);
+  assert.equal(config.defaults.throttleMs, 15000);
+  assert.equal(config.defaults.threshold, 0.8);
+  assert.equal(config.defaults.suggestLocalRepos, true);
+  assert.equal(config.values.debounceMs, 3000);
+});
+
+test("suggestLocalRepos can be turned off and then never scans the host", async (t) => {
+  const env = await setup({ settings: { suggestLocalRepos: false }, discovered: LOCAL_REPOS });
   t.after(() => env.cleanup());
   const outcome = await env.harness.behavior.callRpc("route", { text: "work on the invoices CLI", hostId: "host_server" });
   assert.equal(outcome.status, "ok");
@@ -518,6 +554,25 @@ test("local repo discovery is cached per host and createProject invalidates that
   assert.equal(env.discoverCalls.length, 2);
 });
 
+test("config_save validates debounce and throttle ranges and config_reset restores defaults", async (t) => {
+  const env = await setup();
+  t.after(() => env.cleanup());
+  const before = await env.harness.behavior.callRpc("config_get", null);
+  const bad = { ...before.values, debounceMs: 50 };
+  await assert.rejects(
+    () => env.harness.behavior.callRpc("config_save", { values: bad }),
+    /Debounce must be between 150 and 5000 ms/,
+  );
+  const saved = await env.harness.behavior.callRpc("config_save", {
+    values: { ...before.values, debounceMs: 1200, throttleMs: 6000 },
+  });
+  assert.equal(saved.values.debounceMs, 1200);
+  assert.equal(saved.values.throttleMs, 6000);
+  const reset = await env.harness.behavior.callRpc("config_reset", { keys: ["debounceMs", "throttleMs"] });
+  assert.equal(reset.values.debounceMs, 3000);
+  assert.equal(reset.values.throttleMs, 15000);
+});
+
 test("createProject returns a typed error when the project cannot be created", async (t) => {
   const env = await setup({
     createProject: () => {
@@ -597,4 +652,28 @@ test("routeDelayMs waits for the typing pause, then respects the throttle after 
   assert.equal(routeDelayMs({ now: 1000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 15000);
   assert.equal(routeDelayMs({ now: 10000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 6000);
   assert.equal(routeDelayMs({ now: 17000, lastStartedAt: 1000, throttleMs: 15000, debounceMs: 350 }), 350);
+});
+
+test("route expands @thread mention tokens to the label the human sees, keeping unknown ones", async (t) => {
+  const env = await setup({
+    mentions: { thr_abc123: "Exibir status do orchestrate no bb" },
+  });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", {
+    text: "avalie a thread @thread:thr_abc123 e @thread:thr_abc123; veja @thread:thr_unknown",
+  });
+  assert.equal(outcome.status, "ok");
+  assert.deepEqual(env.mentionCalls, [["thr_abc123", "thr_unknown"]]);
+  assert.equal(
+    env.calls[0].body.state.prompt,
+    "avalie a thread @Exibir status do orchestrate no bb e @Exibir status do orchestrate no bb; veja @thread:thr_unknown",
+  );
+});
+
+test("a failed thread mention lookup leaves the prompt unchanged and routing still works", async (t) => {
+  const env = await setup({ mentionError: new Error("threads unavailable") });
+  t.after(() => env.cleanup());
+  const outcome = await env.harness.behavior.callRpc("route", { text: "veja @thread:thr_abc123" });
+  assert.equal(outcome.status, "ok");
+  assert.equal(env.calls[0].body.state.prompt, "veja @thread:thr_abc123");
 });

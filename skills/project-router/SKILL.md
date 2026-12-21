@@ -15,10 +15,8 @@ The `project-router` plugin fills the New thread composer's project picker from 
 
 ## Settings
 
-`bb plugin config project-router` lists them; set with `bb plugin config project-router set <key> <value>`:
+Settings → Project Router is a tabbed form like Orchestrate's: **General** holds the switches and timing fields, and **Decision model** holds the connection status, endpoint, model, key, test button, threshold, debounce, routing throttle and extra instructions. Save and reset apply from the page; settings live in plugin storage (`config:v1`) and the API key is a mode-0600 file in the plugin's stored files folder.
 
-- `baseUrl` (`{baseUrl}/systemone` System One endpoint), `model`, `apiKey` (secret)
-- `threshold` (confidence that sets the picker automatically, default 0.8), `throttleMs` (minimum ms between decision calls while a prompt changes, default 15000, 3000–120000)
-- `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `suggestLocalRepos` (also consider recent non-project git repos, default off), `projectInstructions`
-
-Settings → Project Router shows the same plus a **Decision model status** section with **Test decision model**.
+- `baseUrl` (`{baseUrl}/systemone` System One endpoint), `model`, `apiKey` (secret, never returned to the UI)
+- `threshold` (confidence that sets the picker automatically, default 0.8), `debounceMs` (typing pause before routing starts, default 3000, 150–5000), `throttleMs` (minimum ms between decision calls while a prompt changes, default 15000, 3000–120000)
+- `autoPick` (toggle starts on), `holdSend` (hold Enter/send while deciding), `includePersonal` (offer "Don't work in a project"), `suggestLocalRepos` (also consider recent non-project git repos, default on), `projectInstructions`
