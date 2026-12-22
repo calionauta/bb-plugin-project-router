@@ -101,7 +101,6 @@ async function setup({
     throttleMs: 15000,
     includePersonal: true,
     autoPick: false,
-    holdSend: true,
     suggestLocalRepos: true,
     projectInstructions: "Prefer the repo the prompt names.",
     ...settings,
@@ -334,7 +333,6 @@ test("config reports settings, setup state and health; a failed route flips heal
 
   let config = await env.harness.behavior.callRpc("config", {});
   assert.equal(config.autoPick, false);
-  assert.equal(config.holdSend, true);
   assert.equal(config.threshold, 0.8);
   assert.equal(config.throttleMs, 5000);
   assert.equal(config.personalProjectId, "proj_personal");

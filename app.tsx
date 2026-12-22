@@ -48,7 +48,6 @@ type ConfirmRepo = {
 type Outcome = { status: "ok"; decision: Decision } | { status: "error"; error: RouteError };
 type PluginConfig = {
   autoPick: boolean;
-  holdSend: boolean;
   suggestLocalRepos: boolean;
   threshold: number;
   debounceMs: number;
@@ -73,6 +72,8 @@ type Entry = {
   outcome: Outcome | null;
   applied: boolean;
   automatic: boolean;
+  // Project id owned by the router's automatic pick; null for a manual or preset selection.
+  autoProjectId: string | null;
   dismissed: boolean;
   seq: number;
   confirmRepo: ConfirmRepo | null;
@@ -90,6 +91,7 @@ const EMPTY: Entry = {
   outcome: null,
   applied: false,
   automatic: false,
+  autoProjectId: null,
   dismissed: false,
   seq: 0,
   confirmRepo: null,
@@ -195,10 +197,6 @@ async function selectProject(
   }
 }
 
-const SUBMIT_SELECTOR = 'button[type="submit"][data-promptbox-submit-action]';
-const EDITOR_SELECTOR = "[data-promptbox-editor-content]";
-const TYPEAHEAD_SELECTOR = "[data-promptbox-typeahead-menu]";
-
 /** Row shell shared by every banner state: leading glyph, copy, trailing actions. */
 function BannerCard({
   icon,
@@ -258,6 +256,13 @@ function RouterToggle() {
   const healthError = config?.health.state === "error" ? config.health.error : null;
   const usable = configured && healthError === null;
   const enabled = usable && entry.enabled;
+  const selectedProjectId =
+    composer.selection?.projectId ??
+    (composer.scope.kind === "new-thread" ? composer.scope.projectId : null);
+  const selectedRealProjectId =
+    selectedProjectId !== null && selectedProjectId !== (config?.personalProjectId ?? null)
+      ? selectedProjectId
+      : null;
   const problem = healthError === null ? null : errorCopy(healthError);
   const debounceMs = config?.debounceMs ?? ROUTE_DEBOUNCE_MS;
   const pauseMs = entry.phaseDurationMs > 0 ? entry.phaseDurationMs : debounceMs;
@@ -293,6 +298,14 @@ function RouterToggle() {
           ? `Cooldown — next check in ${seconds} s.`
           : `Waiting for a typing pause — checking in ${seconds} s.`
         : "Checking which project fits the prompt…";
+  } else if (
+    enabled &&
+    composer.scope.kind === "new-thread" &&
+    selectedRealProjectId !== null &&
+    selectedRealProjectId !== entry.autoProjectId &&
+    !entry.applied
+  ) {
+    status = "Project already selected — routing skipped.";
   }
   const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
   return (
@@ -613,7 +626,6 @@ function RouterBanner() {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const holdRef = useRef(false);
 
   const key = composer.key;
   const entry = useLiveEntry(key);
@@ -621,6 +633,14 @@ function RouterBanner() {
   const debounceMs = config?.debounceMs ?? ROUTE_DEBOUNCE_MS;
   const scope = composer.scope;
   const isNewThread = scope.kind === "new-thread";
+  const selectedProjectId =
+    composer.selection?.projectId ??
+    (scope.kind === "new-thread" ? scope.projectId : null);
+  // BB's personal project means "Don't work in a project", so it counts as no project selected.
+  const selectedRealProjectId =
+    selectedProjectId !== null && selectedProjectId !== (config?.personalProjectId ?? null)
+      ? selectedProjectId
+      : null;
   const text = composer.text.trim();
   const configured = config?.configured === true;
 
@@ -650,7 +670,7 @@ function RouterBanner() {
     const decision = outcome.decision;
     if (decision.kind !== "project") return;
     if ((composer.selection?.projectId ?? null) !== decision.projectId) {
-      patch(key, { applied: false, automatic: false, dismissed: true });
+      patch(key, { applied: false, automatic: false, autoProjectId: null, dismissed: true });
     }
   }, [isNewThread, key, composer.selection?.projectId]);
 
@@ -658,6 +678,20 @@ function RouterBanner() {
     (value: string) => {
       const current = entryOf(key);
       const seq = current.seq + 1;
+      const replacingAutoProjectId = current.autoProjectId;
+      const revertAutoPick = async () => {
+        const personal = loadedConfig?.personalProjectId ?? null;
+        if (replacingAutoProjectId === null || personal === null) return;
+        if ((composer.selection?.projectId ?? null) !== replacingAutoProjectId) return;
+        const cancelled = () => {
+          const latest = entryOf(key);
+          return latest.seq !== seq || !latest.enabled || latest.pendingText !== value;
+        };
+        await selectProject(composer, personal, 2000, cancelled);
+      };
+      const autoCleared = () =>
+        replacingAutoProjectId === null ||
+        (composer.selection?.projectId ?? null) !== replacingAutoProjectId;
       patch(key, {
         seq,
         phase: "requesting",
@@ -683,8 +717,36 @@ function RouterBanner() {
         async (outcome) => {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
+          const personalProjectId = loadedConfig?.personalProjectId ?? null;
+          const selectionNow = composer.selection?.projectId ?? null;
+          const selectionChangedByUser =
+            replacingAutoProjectId !== null
+              ? selectionNow !== replacingAutoProjectId
+              : selectionNow !== null && selectionNow !== personalProjectId;
+          if (selectionChangedByUser) {
+            patch(key, {
+              pendingText: null,
+              phase: null,
+              settledText: null,
+              outcome: null,
+              applied: false,
+              automatic: false,
+              autoProjectId: null,
+              dismissed: true,
+            });
+            return;
+          }
           if (outcome.status === "error") {
-            patch(key, { outcome: outcome as Outcome, settledText: value, pendingText: null, phase: null });
+            await revertAutoPick();
+            const afterRevert = entryOf(key);
+            if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
+            patch(key, {
+              outcome: outcome as Outcome,
+              settledText: value,
+              pendingText: null,
+              phase: null,
+              ...(autoCleared() ? { autoProjectId: null } : {}),
+            });
             return;
           }
           const decision = outcome.decision as Decision;
@@ -701,6 +763,7 @@ function RouterBanner() {
               outcome: { status: "ok", decision },
               applied: selected,
               automatic: true,
+              autoProjectId: selected ? decision.projectId : replacingAutoProjectId,
               dismissed: false,
               settledText: value,
               pendingText: null,
@@ -708,25 +771,65 @@ function RouterBanner() {
             });
             return;
           }
-          patch(key, { outcome: { status: "ok", decision }, settledText: value, pendingText: null, phase: null });
+          await revertAutoPick();
+          const afterRevert = entryOf(key);
+          if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
+          patch(key, {
+            outcome: { status: "ok", decision },
+            settledText: value,
+            pendingText: null,
+            phase: null,
+            ...(autoCleared() ? { autoProjectId: null } : {}),
+          });
         },
         (cause: unknown) => {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
-          patch(key, {
-            settledText: value,
-            pendingText: null,
-            phase: null,
-            outcome: {
-              status: "error",
-              error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
-            },
+          void revertAutoPick().then(() => {
+            const afterRevert = entryOf(key);
+            if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
+            patch(key, {
+              settledText: value,
+              pendingText: null,
+              phase: null,
+              ...(autoCleared() ? { autoProjectId: null } : {}),
+              outcome: {
+                status: "error",
+                error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
+              },
+            });
           });
         },
       );
     },
     [composer, key, rpc],
   );
+
+  // Sending clears the pending check so a late answer never sets a project on the next draft.
+  useEffect(() => {
+    if (!isNewThread) return;
+    return composer.onSubmitted(() => {
+      const current = entryOf(key);
+      if (current.pendingText === null && current.settledText === null && current.outcome === null) return;
+      patch(key, {
+        seq: current.seq + 1,
+        phase: null,
+        phaseStartedAt: 0,
+        phaseDurationMs: 0,
+        pendingText: null,
+        settledText: null,
+        outcome: null,
+        applied: false,
+        automatic: false,
+        autoProjectId: null,
+        dismissed: false,
+        confirmRepo: null,
+      });
+    });
+  }, [composer, isNewThread, key]);
+
+  const autoOwned = selectedRealProjectId !== null && selectedRealProjectId === entry.autoProjectId;
+  const lockedProjectId = selectedRealProjectId !== null && !autoOwned ? selectedRealProjectId : null;
 
   // Debounce typing into one decision request per settled prompt.
   useEffect(() => {
@@ -743,12 +846,15 @@ function RouterBanner() {
           outcome: null,
           applied: false,
           automatic: false,
+          autoProjectId: null,
           dismissed: false,
           confirmRepo: null,
         });
       }
       return;
     }
+    // A real project picked in the project view or manually is the choice; only a router-owned pick is rechecked on edits.
+    if (lockedProjectId !== null) return;
     const current = entryOf(key);
     if (current.pendingText === text || current.settledText === text) return;
     const wait = routeDelayMs({
@@ -775,76 +881,7 @@ function RouterBanner() {
         patch(key, { phase: null, phaseStartedAt: 0, phaseDurationMs: 0, pendingText: null });
       }
     };
-  }, [config?.throttleMs, configured, debounceMs, entry.enabled, isNewThread, key, route, text]);
-
-  const holding =
-    configured && isNewThread && entry.enabled && (config?.holdSend ?? true) && text !== "" && (entry.pendingText !== null || entry.settledText !== text);
-
-  // The SDK cannot hold a composer's send; block Enter and clicks while the decision for this text is in flight.
-  // shortcut: bb's composer DOM selectors, time to upgrade when the SDK grows a send guard
-  holdRef.current = holding;
-  useEffect(() => {
-    if (!isNewThread) return;
-    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
-    if (root === null) return;
-    const block = (event: Event) => {
-      if (!holdRef.current) return;
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    const onSubmitKey = (event: KeyboardEvent) => {
-      if (event.key !== "Enter" || event.shiftKey) return;
-      if (event.isComposing || event.keyCode === 229) return;
-      if (!(event.target instanceof Element) || event.target.closest(EDITOR_SELECTOR) === null) return;
-      if (document.querySelector(TYPEAHEAD_SELECTOR) !== null) return;
-      if (window.matchMedia("(pointer: coarse)").matches) return;
-      block(event);
-    };
-    const onButton = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest(SUBMIT_SELECTOR) !== null) block(event);
-    };
-    const onPointerUp = (event: PointerEvent) => {
-      if (event.pointerType === "touch") onButton(event);
-    };
-    root.addEventListener("keydown", onSubmitKey, true);
-    root.addEventListener("submit", block, true);
-    root.addEventListener("click", onButton, true);
-    root.addEventListener("pointerup", onPointerUp, true);
-    return () => {
-      root.removeEventListener("keydown", onSubmitKey, true);
-      root.removeEventListener("submit", block, true);
-      root.removeEventListener("click", onButton, true);
-      root.removeEventListener("pointerup", onPointerUp, true);
-    };
-  }, [isNewThread]);
-
-  // Dim the send button while the draft's project is still being decided.
-  useEffect(() => {
-    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
-    const button = root?.querySelector<HTMLElement>(SUBMIT_SELECTOR) ?? null;
-    if (button === null) return;
-    const previousTitle = button.title;
-    const previousCursor = button.style.cursor;
-    if (holding) {
-      button.setAttribute("aria-disabled", "true");
-      button.setAttribute("disabled", "");
-      button.style.opacity = "0.45";
-      button.style.cursor = "not-allowed";
-      button.title =
-        entry.phase === "waiting"
-          ? entry.phaseDurationMs > debounceMs
-            ? "Waiting for the routing throttle before Project Router asks the decision model — sending waits"
-            : "Waiting for a typing pause before Project Router asks the decision model — sending waits"
-          : "Asking the decision model which project fits — sending waits for the answer";
-    }
-    return () => {
-      button.removeAttribute("aria-disabled");
-      button.removeAttribute("disabled");
-      button.style.opacity = "";
-      button.style.cursor = previousCursor;
-      button.title = previousTitle;
-    };
-  }, [debounceMs, entry.phase, holding]);
+  }, [config?.throttleMs, configured, debounceMs, entry.enabled, isNewThread, key, lockedProjectId, route, text]);
 
   if (!isNewThread || config === null) return <div ref={rootRef} />;
 
@@ -861,6 +898,7 @@ function RouterBanner() {
       patch(key, {
         applied: selected,
         automatic: false,
+        autoProjectId: null,
         dismissed: false,
         outcome: { status: "ok", decision: next },
       });
@@ -877,7 +915,9 @@ function RouterBanner() {
       return latest.seq !== seq || !latest.enabled || latest.pendingText !== null || latest.settledText !== settled;
     };
     void selectProject(composer, personal, 2000, cancelled).then((cleared) => {
-      if (cleared && !cancelled()) patch(key, { applied: false, automatic: false, dismissed: true });
+      if (cleared && !cancelled()) {
+        patch(key, { applied: false, automatic: false, autoProjectId: null, dismissed: true });
+      }
     });
   };
 
@@ -938,6 +978,7 @@ function RouterBanner() {
             confirmRepo: null,
             applied: selected,
             automatic: false,
+            autoProjectId: null,
             dismissed: false,
             outcome: { status: "ok", decision },
           });
@@ -995,20 +1036,24 @@ function RouterBanner() {
             <BannerCard
               icon={<Icon name="Clock" className="size-4" />}
               title="Waiting for the routing throttle…"
-              subtitle={`Next decision check can start when the ring is full (${Math.round(entry.phaseDurationMs / 100) / 10} s) — sending waits until the picker is decided`}
+              subtitle={`${entry.autoProjectId !== null ? "Rechecking the auto-selected project" : "Next decision check can start"} when the ring is full (${Math.round(entry.phaseDurationMs / 100) / 10} s) — you can send now`}
             />
           ) : (
             <BannerCard
               icon={<Icon name="Clock" className="size-4" />}
               title="Waiting for a typing pause…"
-              subtitle="Project Router checks this draft once you stop typing — sending waits until the picker is decided"
+              subtitle={
+                entry.autoProjectId !== null
+                  ? "Project was auto-selected for the previous prompt — rechecking this one once you stop typing; you can send now"
+                  : "Project Router checks this draft once you stop typing — you can send now"
+              }
             />
           )
         ) : (
           <BannerCard
             icon={<ActivityMotion motion="spin" icon="FolderSearch" iconClassName="size-4" />}
             title="Asking the decision model which project fits…"
-            subtitle="Waiting for the answer — sending waits until the picker is set"
+            subtitle="Waiting for the answer — you can send now"
           />
         );
     } else if (outcome === null) {

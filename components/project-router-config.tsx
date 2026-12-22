@@ -22,7 +22,6 @@ type Confirm = {
 
 type StatusConfig = {
   autoPick: boolean;
-  holdSend: boolean;
   suggestLocalRepos: boolean;
   threshold: number;
   debounceMs: number;
@@ -209,7 +208,6 @@ function DecisionStatus() {
             ["Model", config.model || "not set"],
             ["API key", config.apiKeySet ? "set" : "not set"],
             ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
-            ["Hold send while deciding", config.holdSend ? "on" : "off"],
             ["Suggest local repos", config.suggestLocalRepos ? "on" : "off"],
             ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
             ["Debounce", `${config.debounceMs} ms`],
@@ -414,12 +412,6 @@ export function ProjectRouterConfig() {
             description="The composer's Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project; a project you chose yourself is never overwritten, you get a Use button instead."
             checked={draft.autoPick}
             onCheckedChange={(checked) => update("autoPick", checked)}
-          />
-          <Toggle
-            label="Hold sending until the project is picked"
-            description="While a new-thread prompt is being matched to a project, Enter and the send button wait so the thread starts in the picked project."
-            checked={draft.holdSend}
-            onCheckedChange={(checked) => update("holdSend", checked)}
           />
           <Toggle
             label="Offer “Don't work in a project” as an option"
