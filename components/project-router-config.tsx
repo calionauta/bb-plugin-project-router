@@ -495,9 +495,15 @@ export function ProjectRouterConfig() {
           >
             <Toggle
               label="Run automatically in New thread composers"
-              description="The Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project. A project you chose yourself is never overwritten — you get a Use button instead."
+              description="The Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project or with a preselected one. A project you chose yourself is never overwritten — you get a Use button instead."
               checked={draft.autoPick}
               onCheckedChange={(checked) => update("autoPick", checked)}
+            />
+            <Toggle
+              label="Route even when a project is already selected"
+              description="BB opens New thread with the last used project selected. With this on, routing runs anyway and a confident pick can replace that preselected project. A project you pick yourself stays authoritative. Turn off to skip routing when the composer already had a project selected."
+              checked={draft.routeSelectedProject}
+              onCheckedChange={(checked) => update("routeSelectedProject", checked)}
             />
             <Toggle
               label="Offer “Don't work in a project” as an option"

@@ -69,6 +69,7 @@ const healthSchema = z.object({
 
 const configSchema = z.object({
   autoPick: z.boolean(),
+  routeSelectedProject: z.boolean(),
   suggestLocalRepos: z.boolean(),
   threshold: z.number(),
   debounceMs: z.number(),
@@ -88,6 +89,7 @@ const configValuesSchema = z.object({
   debounceMs: z.number(),
   throttleMs: z.number(),
   autoPick: z.boolean(),
+  routeSelectedProject: z.boolean(),
   includePersonal: z.boolean(),
   suggestLocalRepos: z.boolean(),
   projectInstructions: z.string(),
@@ -160,6 +162,7 @@ type RouterConfig = {
   throttleMs: number;
   projectInstructions: string;
   autoPick: boolean;
+  routeSelectedProject: boolean;
   suggestLocalRepos: boolean;
 };
 
@@ -319,6 +322,7 @@ export default async function plugin(bb: BbPluginApi) {
       includePersonal: config.includePersonal !== false,
       projectInstructions: String(config.projectInstructions ?? "").trim(),
       autoPick: config.autoPick === true,
+      routeSelectedProject: config.routeSelectedProject !== false,
       suggestLocalRepos: config.suggestLocalRepos === true,
     };
   }
@@ -611,6 +615,7 @@ export default async function plugin(bb: BbPluginApi) {
     const projects = await bb.sdk.projects.list({ includePersonal: true }).catch(() => []);
     return {
       autoPick: config.autoPick,
+      routeSelectedProject: config.routeSelectedProject,
       threshold: config.threshold,
       debounceMs: config.debounceMs,
       throttleMs: config.throttleMs,

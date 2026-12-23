@@ -5,7 +5,7 @@ A card above the New thread composer names the project the prompt belongs to, sh
 - A confident pick sets the picker automatically while you type; the card shows why it was auto-selected (confidence vs threshold) and offers **Change project…** (opens BB's project picker) and **Clear project** (leaves no project).
 - When the model is unsure, it shows its two closest projects with percentages, plus any matching local git repos.
 - Optionally suggests recent local git repos that aren't BB projects yet (GitHub icon and Not in bb yet badges); adding one asks for a name and a click, never automatic.
-- Only runs when the composer has no real project selected (Personal/“Don’t work in a project” counts as none); a composer opened inside a project or picked manually skips the decision model, while an automatically picked project is rechecked on prompt edits and falls back to no project if no longer supported. Sending is never blocked while a pick is being decided.
+- Runs when the composer has no real project selected (Personal/“Don’t work in a project” counts as none), and by default also when BB preselected the last used project; a confident pick can replace that preset, while a project you pick yourself stays authoritative. Turn `routeSelectedProject` off to skip when the composer already had a project selected. Automatically picked projects are rechecked on prompt edits and fall back to the preselected project (or no project) if no longer supported. Sending is never blocked while a pick is being decided.
 - When the model is unset or failing, the card says why and links to the settings.
 
 ## How it works

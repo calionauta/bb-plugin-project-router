@@ -333,6 +333,7 @@ test("config reports settings, setup state and health; a failed route flips heal
 
   let config = await env.harness.behavior.callRpc("config", {});
   assert.equal(config.autoPick, false);
+  assert.equal(config.routeSelectedProject, true);
   assert.equal(config.threshold, 0.8);
   assert.equal(config.throttleMs, 5000);
   assert.equal(config.personalProjectId, "proj_personal");
@@ -453,6 +454,7 @@ test("config defaults match Orchestrate's time settings and enable local repo se
   assert.equal(config.defaults.debounceMs, 3000);
   assert.equal(config.defaults.throttleMs, 15000);
   assert.equal(config.defaults.threshold, 0.8);
+  assert.equal(config.defaults.routeSelectedProject, true);
   assert.equal(config.defaults.suggestLocalRepos, true);
   assert.equal(config.values.debounceMs, 3000);
 });
@@ -562,13 +564,19 @@ test("config_save validates debounce and throttle ranges and config_reset restor
     /Debounce must be between 150 and 5000 ms/,
   );
   const saved = await env.harness.behavior.callRpc("config_save", {
-    values: { ...before.values, debounceMs: 1200, throttleMs: 6000 },
+    values: { ...before.values, debounceMs: 1200, throttleMs: 6000, routeSelectedProject: false },
   });
   assert.equal(saved.values.debounceMs, 1200);
   assert.equal(saved.values.throttleMs, 6000);
-  const reset = await env.harness.behavior.callRpc("config_reset", { keys: ["debounceMs", "throttleMs"] });
+  assert.equal(saved.values.routeSelectedProject, false);
+  const routedConfig = await env.harness.behavior.callRpc("config", {});
+  assert.equal(routedConfig.routeSelectedProject, false);
+  const reset = await env.harness.behavior.callRpc("config_reset", {
+    keys: ["debounceMs", "throttleMs", "routeSelectedProject"],
+  });
   assert.equal(reset.values.debounceMs, 3000);
   assert.equal(reset.values.throttleMs, 15000);
+  assert.equal(reset.values.routeSelectedProject, true);
 });
 
 test("createProject returns a typed error when the project cannot be created", async (t) => {

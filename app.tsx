@@ -48,6 +48,7 @@ type ConfirmRepo = {
 type Outcome = { status: "ok"; decision: Decision } | { status: "error"; error: RouteError };
 type PluginConfig = {
   autoPick: boolean;
+  routeSelectedProject: boolean;
   suggestLocalRepos: boolean;
   threshold: number;
   debounceMs: number;
@@ -74,6 +75,8 @@ type Entry = {
   automatic: boolean;
   // Project id owned by the router's automatic pick; null for a manual or preset selection.
   autoProjectId: string | null;
+  // Real project the composer started with (BB remembers the last used one).
+  presetProjectId: string | null;
   dismissed: boolean;
   seq: number;
   confirmRepo: ConfirmRepo | null;
@@ -92,6 +95,7 @@ const EMPTY: Entry = {
   applied: false,
   automatic: false,
   autoProjectId: null,
+  presetProjectId: null,
   dismissed: false,
   seq: 0,
   confirmRepo: null,
@@ -167,6 +171,10 @@ function ageLabel(at: number | null): string {
 
 function isGitHubUrl(url: string | null | undefined): boolean {
   return url != null && /(^|[@/.-])github\.com[:/]/i.test(url);
+}
+
+function composerProjectId(composer: ReturnType<typeof useComposer>): string | null {
+  return composer.selection?.projectId ?? (composer.scope.kind === "new-thread" ? composer.scope.projectId : null);
 }
 
 function composerHostId(composer: ReturnType<typeof useComposer>): string | null {
@@ -303,6 +311,7 @@ function RouterToggle() {
     composer.scope.kind === "new-thread" &&
     selectedRealProjectId !== null &&
     selectedRealProjectId !== entry.autoProjectId &&
+    !(config?.routeSelectedProject === true && selectedRealProjectId === entry.presetProjectId) &&
     !entry.applied
   ) {
     status = "Project already selected — routing skipped.";
@@ -657,41 +666,94 @@ function RouterBanner() {
   useEffect(() => {
     if (!isNewThread) return;
     if (entries.has(key)) return;
-    entries.set(key, { ...EMPTY, enabled: loadedConfig?.autoPick ?? false });
+    entries.set(key, {
+      ...EMPTY,
+      enabled: loadedConfig?.autoPick ?? false,
+      presetProjectId: selectedProjectId,
+    });
     emit();
   }, [isNewThread, key]);
 
-  // A manual change or clear in the composer picker ends the automatic pick's claim on it.
+  // A manual pick or clear in the composer picker ends the router's claim on it.
   useEffect(() => {
-    if (!isNewThread) return;
+    if (!isNewThread || config === null) return;
     const current = entryOf(key);
+    if (current.pendingText !== null) return;
     const outcome = current.outcome;
-    if (!current.applied || outcome === null || outcome.status !== "ok") return;
-    const decision = outcome.decision;
-    if (decision.kind !== "project") return;
-    if ((composer.selection?.projectId ?? null) !== decision.projectId) {
-      patch(key, { applied: false, automatic: false, autoProjectId: null, dismissed: true });
+    const appliedDecision =
+      current.applied && outcome !== null && outcome.status === "ok" && outcome.decision.kind === "project"
+        ? outcome.decision.projectId
+        : null;
+    const routerOwned = selectedRealProjectId !== null && selectedRealProjectId === current.autoProjectId;
+    const selectedPreset =
+      selectedRealProjectId !== null &&
+      selectedRealProjectId === current.presetProjectId &&
+      (current.autoProjectId === null || current.autoProjectId === current.presetProjectId);
+    if (selectedRealProjectId === null) {
+      if (current.presetProjectId === null && current.autoProjectId === null && !current.applied && !current.automatic) {
+        return;
+      }
+      patch(key, {
+        presetProjectId: null,
+        autoProjectId: null,
+        ...(current.applied || current.automatic
+          ? { applied: false, automatic: false, dismissed: outcome !== null }
+          : {}),
+      });
+      return;
     }
-  }, [isNewThread, key, composer.selection?.projectId]);
+    if (routerOwned || selectedPreset) return;
+    if (current.applied && appliedDecision === selectedRealProjectId) return;
+    if (
+      current.presetProjectId === null &&
+      current.autoProjectId === null &&
+      !current.applied &&
+      !current.automatic &&
+      (outcome === null || current.dismissed)
+    ) {
+      return;
+    }
+    patch(key, {
+      presetProjectId: null,
+      autoProjectId: null,
+      applied: false,
+      automatic: false,
+      dismissed: outcome !== null,
+    });
+  }, [
+    isNewThread,
+    key,
+    config?.personalProjectId,
+    config?.routeSelectedProject,
+    composer.selection?.projectId,
+    entry.autoProjectId,
+    entry.pendingText,
+    entry.presetProjectId,
+    selectedRealProjectId,
+  ]);
 
   const route = useCallback(
     (value: string) => {
       const current = entryOf(key);
       const seq = current.seq + 1;
       const replacingAutoProjectId = current.autoProjectId;
-      const revertAutoPick = async () => {
-        const personal = loadedConfig?.personalProjectId ?? null;
-        if (replacingAutoProjectId === null || personal === null) return;
-        if ((composer.selection?.projectId ?? null) !== replacingAutoProjectId) return;
+      const requestProjectId = composerProjectId(composer);
+      const fallbackProjectId =
+        (loadedConfig?.routeSelectedProject !== false ? current.presetProjectId : null) ??
+        loadedConfig?.personalProjectId ??
+        null;
+      const revertAutoPick = async (): Promise<string | null> => {
+        if (replacingAutoProjectId === null || fallbackProjectId === null) return null;
+        if ((composer.selection?.projectId ?? null) !== replacingAutoProjectId) return null;
         const cancelled = () => {
           const latest = entryOf(key);
           return latest.seq !== seq || !latest.enabled || latest.pendingText !== value;
         };
-        await selectProject(composer, personal, 2000, cancelled);
+        const reverted = await selectProject(composer, fallbackProjectId, 2000, cancelled);
+        return reverted ? fallbackProjectId : null;
       };
-      const autoCleared = () =>
-        replacingAutoProjectId === null ||
-        (composer.selection?.projectId ?? null) !== replacingAutoProjectId;
+      const autoCleared = (revertedTo: string | null) =>
+        revertedTo !== null && (composer.selection?.projectId ?? null) === revertedTo;
       patch(key, {
         seq,
         phase: "requesting",
@@ -707,23 +769,17 @@ function RouterBanner() {
         confirmRepo: null,
       });
       const hostId = composerHostId(composer);
-      const projectId = composer.selection?.projectId ?? null;
       // The RPC caps prompt text at 4000 characters; keep the full draft text as the settled key.
       void rpc.call("route", {
         text: value.slice(0, 4000),
         ...(hostId !== null ? { hostId } : {}),
-        ...(projectId !== null ? { projectId } : {}),
+        ...(requestProjectId !== null ? { projectId: requestProjectId } : {}),
       }).then(
         async (outcome) => {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
-          const personalProjectId = loadedConfig?.personalProjectId ?? null;
-          const selectionNow = composer.selection?.projectId ?? null;
-          const selectionChangedByUser =
-            replacingAutoProjectId !== null
-              ? selectionNow !== replacingAutoProjectId
-              : selectionNow !== null && selectionNow !== personalProjectId;
-          if (selectionChangedByUser) {
+          const selectionNow = composerProjectId(composer);
+          if (selectionNow !== requestProjectId) {
             patch(key, {
               pendingText: null,
               phase: null,
@@ -732,12 +788,13 @@ function RouterBanner() {
               applied: false,
               automatic: false,
               autoProjectId: null,
+              presetProjectId: null,
               dismissed: true,
             });
             return;
           }
           if (outcome.status === "error") {
-            await revertAutoPick();
+            const revertedTo = await revertAutoPick();
             const afterRevert = entryOf(key);
             if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
             patch(key, {
@@ -745,13 +802,13 @@ function RouterBanner() {
               settledText: value,
               pendingText: null,
               phase: null,
-              ...(autoCleared() ? { autoProjectId: null } : {}),
+              ...(autoCleared(revertedTo) ? { autoProjectId: null } : {}),
             });
             return;
           }
           const decision = outcome.decision as Decision;
           if (decision.kind === "project" && decision.confident) {
-            const alreadySelected = (composer.selection?.projectId ?? null) === decision.projectId;
+            const alreadySelected = composerProjectId(composer) === decision.projectId;
             const cancelled = () => {
               const latest = entryOf(key);
               return latest.seq !== seq || !latest.enabled || latest.pendingText !== value;
@@ -771,7 +828,7 @@ function RouterBanner() {
             });
             return;
           }
-          await revertAutoPick();
+          const revertedTo = await revertAutoPick();
           const afterRevert = entryOf(key);
           if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
           patch(key, {
@@ -779,20 +836,20 @@ function RouterBanner() {
             settledText: value,
             pendingText: null,
             phase: null,
-            ...(autoCleared() ? { autoProjectId: null } : {}),
+            ...(autoCleared(revertedTo) ? { autoProjectId: null } : {}),
           });
         },
         (cause: unknown) => {
           const atAnswer = entryOf(key);
           if (atAnswer.seq !== seq || atAnswer.pendingText !== value) return;
-          void revertAutoPick().then(() => {
+          void revertAutoPick().then((revertedTo) => {
             const afterRevert = entryOf(key);
             if (afterRevert.seq !== seq || afterRevert.pendingText !== value) return;
             patch(key, {
               settledText: value,
               pendingText: null,
               phase: null,
-              ...(autoCleared() ? { autoProjectId: null } : {}),
+              ...(autoCleared(revertedTo) ? { autoProjectId: null } : {}),
               outcome: {
                 status: "error",
                 error: { kind: "unknown", message: cause instanceof Error ? cause.message : String(cause) },
@@ -811,6 +868,7 @@ function RouterBanner() {
     return composer.onSubmitted(() => {
       const current = entryOf(key);
       if (current.pendingText === null && current.settledText === null && current.outcome === null) return;
+      const nextPresetProjectId = composerProjectId(composer);
       patch(key, {
         seq: current.seq + 1,
         phase: null,
@@ -822,6 +880,7 @@ function RouterBanner() {
         applied: false,
         automatic: false,
         autoProjectId: null,
+        presetProjectId: nextPresetProjectId,
         dismissed: false,
         confirmRepo: null,
       });
@@ -829,7 +888,12 @@ function RouterBanner() {
   }, [composer, isNewThread, key]);
 
   const autoOwned = selectedRealProjectId !== null && selectedRealProjectId === entry.autoProjectId;
-  const lockedProjectId = selectedRealProjectId !== null && !autoOwned ? selectedRealProjectId : null;
+  const presetOwned =
+    config?.routeSelectedProject === true &&
+    selectedRealProjectId !== null &&
+    selectedRealProjectId === entry.presetProjectId;
+  const lockedProjectId =
+    selectedRealProjectId !== null && !autoOwned && !presetOwned ? selectedRealProjectId : null;
 
   // Debounce typing into one decision request per settled prompt.
   useEffect(() => {
@@ -853,7 +917,7 @@ function RouterBanner() {
       }
       return;
     }
-    // A real project picked in the project view or manually is the choice; only a router-owned pick is rechecked on edits.
+    // A real project picked manually is the choice; a router pick or a preselected one is rechecked on edits.
     if (lockedProjectId !== null) return;
     const current = entryOf(key);
     if (current.pendingText === text || current.settledText === text) return;
@@ -899,6 +963,7 @@ function RouterBanner() {
         applied: selected,
         automatic: false,
         autoProjectId: null,
+        presetProjectId: null,
         dismissed: false,
         outcome: { status: "ok", decision: next },
       });
@@ -916,7 +981,13 @@ function RouterBanner() {
     };
     void selectProject(composer, personal, 2000, cancelled).then((cleared) => {
       if (cleared && !cancelled()) {
-        patch(key, { applied: false, automatic: false, autoProjectId: null, dismissed: true });
+        patch(key, {
+          applied: false,
+          automatic: false,
+          autoProjectId: null,
+          presetProjectId: null,
+          dismissed: true,
+        });
       }
     });
   };
@@ -979,6 +1050,7 @@ function RouterBanner() {
             applied: selected,
             automatic: false,
             autoProjectId: null,
+            presetProjectId: null,
             dismissed: false,
             outcome: { status: "ok", decision },
           });

@@ -7,6 +7,7 @@ export type ProjectRouterConfig = {
   debounceMs: number;
   throttleMs: number;
   autoPick: boolean;
+  routeSelectedProject: boolean;
   includePersonal: boolean;
   suggestLocalRepos: boolean;
   projectInstructions: string;
@@ -21,6 +22,7 @@ export const CONFIG_DEFAULTS: ProjectRouterConfig = {
   debounceMs: 3000,
   throttleMs: 15000,
   autoPick: false,
+  routeSelectedProject: true,
   includePersonal: true,
   suggestLocalRepos: true,
   projectInstructions: "",
