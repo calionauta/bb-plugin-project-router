@@ -314,7 +314,9 @@ function RouterToggle() {
     !(config?.routeSelectedProject === true && selectedRealProjectId === entry.presetProjectId) &&
     !entry.applied
   ) {
-    status = "Project already selected — routing skipped.";
+    status = entry.dismissed
+      ? "You picked this project — routing stays out of it."
+      : "Project already selected — routing skipped.";
   }
   const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
   return (
@@ -711,6 +713,9 @@ function RouterBanner() {
       !current.automatic &&
       (outcome === null || current.dismissed)
     ) {
+      // BB can apply the last-used project after this entry was created: adopt it as the preset.
+      // A picker change by the user marks the entry dismissed, so it stays locked instead.
+      if (!current.dismissed) patch(key, { presetProjectId: selectedRealProjectId });
       return;
     }
     patch(key, {
@@ -718,7 +723,7 @@ function RouterBanner() {
       autoProjectId: null,
       applied: false,
       automatic: false,
-      dismissed: outcome !== null,
+      dismissed: true,
     });
   }, [
     isNewThread,
