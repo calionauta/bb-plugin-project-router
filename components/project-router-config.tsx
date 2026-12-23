@@ -54,6 +54,70 @@ function ageLabel(at: number | null): string {
   return new Date(at).toLocaleDateString();
 }
 
+const INLINE_CODE =
+  "rounded-md border border-border/60 bg-muted px-1.5 py-0.5 font-mono text-[0.88em] font-medium text-foreground";
+
+function SettingsSection({
+  icon,
+  title,
+  description,
+  action,
+  children,
+}: {
+  icon: string;
+  title: string;
+  description?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="overflow-hidden rounded-xl border border-border/80 bg-card">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 bg-muted/20 px-4 py-3.5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background text-muted-foreground">
+            <Icon name={icon} aria-hidden className="size-4" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+            {description === undefined ? null : (
+              <p className="mt-1 max-w-3xl text-[13px] leading-5 text-muted-foreground">{description}</p>
+            )}
+          </div>
+        </div>
+        {action === undefined ? null : <div className="shrink-0">{action}</div>}
+      </div>
+      <div className="grid gap-4 p-4">{children}</div>
+    </section>
+  );
+}
+
+function InfoCallout({
+  tone = "info",
+  title,
+  children,
+}: {
+  tone?: "info" | "warning";
+  title?: string;
+  children: React.ReactNode;
+}) {
+  const warning = tone === "warning";
+  return (
+    <div
+      className={
+        warning
+          ? "flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-3 text-[13px] leading-5 text-amber-800 dark:text-amber-200"
+          : "flex items-start gap-2.5 rounded-lg border border-border/70 bg-muted/25 px-3.5 py-3 text-[13px] leading-5 text-muted-foreground"
+      }
+    >
+      <Icon name={warning ? "AlertTriangle" : "Info"} aria-hidden className="mt-0.5 size-4 shrink-0" />
+      <div className="min-w-0 space-y-0.5">
+        {title === undefined ? null : <p className="font-medium text-foreground">{title}</p>}
+        <div>{children}</div>
+      </div>
+    </div>
+  );
+}
+
 function Field({
   label,
   description,
@@ -64,11 +128,11 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    <label className="flex h-full min-w-0 flex-col gap-1.5">
+    <label className="flex h-full min-w-0 flex-col gap-2">
       <span className="block space-y-1">
-        <span className="block text-sm font-medium text-foreground">{label}</span>
+        <span className="block text-[13px] font-medium text-foreground">{label}</span>
         {description === undefined ? null : (
-          <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+          <span className="block text-xs leading-5 text-muted-foreground">{description}</span>
         )}
       </span>
       <span className="mt-auto block">{children}</span>
@@ -88,11 +152,11 @@ function Toggle({
   description: string;
 }) {
   return (
-    <label className="flex items-start gap-2.5 rounded-lg border border-border p-3">
+    <label className="flex items-start gap-3 rounded-lg border border-border/70 bg-background/50 px-3.5 py-3 transition-colors hover:border-border">
       <Checkbox className="mt-0.5" checked={checked} onCheckedChange={(value) => onCheckedChange(value === true)} />
-      <span className="min-w-0 space-y-0.5">
-        <span className="block text-sm font-medium text-foreground">{label}</span>
-        <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+      <span className="min-w-0 space-y-1">
+        <span className="block text-[13px] font-medium text-foreground">{label}</span>
+        <span className="block text-xs leading-5 text-muted-foreground">{description}</span>
       </span>
     </label>
   );
@@ -152,11 +216,14 @@ function DecisionStatus() {
         : null;
 
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className="overflow-hidden rounded-xl border border-border/80 bg-card">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 bg-muted/20 px-4 py-3.5">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium">Decision model</span>
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background text-muted-foreground">
+              <Icon name="Target" aria-hidden className="size-4" />
+            </span>
+            <span className="text-sm font-semibold text-foreground">Decision model</span>
             {config === null ? null : !config.configured ? (
               <Badge variant="outline">Not set up</Badge>
             ) : config.health.state === "error" ? (
@@ -173,7 +240,7 @@ function DecisionStatus() {
               <Badge variant="outline">Not tested yet</Badge>
             )}
           </div>
-          <p className="text-xs text-muted-foreground">
+          <p className="max-w-3xl pl-11 text-[13px] leading-5 text-muted-foreground">
             {config === null
               ? "Reading the plugin configuration…"
               : !config.configured
@@ -189,6 +256,7 @@ function DecisionStatus() {
           type="button"
           size="sm"
           variant="outline"
+          className="h-8 gap-1.5 text-xs"
           onClick={runCheck}
           disabled={probe.state === "running" || config === null || !config.configured}
         >
@@ -201,45 +269,51 @@ function DecisionStatus() {
         </Button>
       </div>
 
-      {config === null ? null : (
-        <dl className="grid gap-x-6 gap-y-1.5 text-xs sm:grid-cols-2">
-          {[
-            ["Endpoint", config.baseUrl || "not set"],
-            ["Model", config.model || "not set"],
-            ["API key", config.apiKeySet ? "set" : "not set"],
-            ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
-            ["Suggest local repos", config.suggestLocalRepos ? "on" : "off"],
-            ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
-            ["Debounce", `${config.debounceMs} ms`],
-            ["Routing throttle", `${config.throttleMs} ms`],
-          ].map(([label, value]) => (
-            <div key={label} className="flex items-baseline justify-between gap-3">
-              <dt className="shrink-0 text-muted-foreground">{label}</dt>
-              <dd className="min-w-0 truncate text-right font-mono text-[11px] text-foreground" title={value}>
-                {value}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
+      <div className="grid gap-4 p-4">
+        {config === null ? null : (
+          <dl className="grid gap-x-6 gap-y-2 rounded-lg border border-border/70 bg-background/50 px-3.5 py-3 text-[13px] sm:grid-cols-2">
+            {[
+              ["Endpoint", config.baseUrl || "not set"],
+              ["Model", config.model || "not set"],
+              ["API key", config.apiKeySet ? "set" : "not set"],
+              ["Auto-pick in New thread", config.autoPick ? "on" : "off"],
+              ["Suggest local repos", config.suggestLocalRepos ? "on" : "off"],
+              ["Threshold", `${config.threshold} — ≥ ${percent(config.threshold)} sets the picker`],
+              ["Debounce", `${config.debounceMs} ms`],
+              ["Routing throttle", `${config.throttleMs} ms`],
+            ].map(([label, value]) => (
+              <div key={label} className="flex items-baseline justify-between gap-3 border-border/50 sm:border-b sm:pb-1.5">
+                <dt className="shrink-0 text-muted-foreground">{label}</dt>
+                <dd className="min-w-0 truncate text-right font-mono text-xs font-medium text-foreground" title={value}>
+                  {value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
 
-      {probe.state === "done" && probe.ok ? (
-        <div className="flex items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-xs text-foreground">
-          <Icon name="CircleCheck" className="size-4 text-primary" />
-          Decision model answered in {probe.latencyMs} ms.
-        </div>
-      ) : null}
-
-      {failingError === null ? null : (
-        <div className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2">
-          <div className="flex items-center gap-2 text-xs font-medium text-destructive">
-            <Icon name="AlertCircle" className="size-4" />
-            {routeErrorCopy(failingError).title}
+        {probe.state === "done" && probe.ok ? (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-3 text-[13px] text-foreground">
+            <Icon name="CircleCheck" className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            System One answered in {probe.latencyMs} ms — endpoint, model and key are working.
           </div>
-          <p className="text-xs text-muted-foreground">{routeErrorCopy(failingError).hint}</p>
-          <p className="font-mono text-[11px] text-muted-foreground">{failingError.message}</p>
-        </div>
-      )}
+        ) : null}
+
+        {failingError === null ? null : (
+          <div className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-3">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-destructive">
+              <Icon name="AlertCircle" className="size-4 shrink-0" />
+              {routeErrorCopy(failingError).title}
+            </div>
+            <p className="text-[13px] leading-5 text-muted-foreground">
+              {routeErrorCopy(failingError).hint}
+            </p>
+            <p className="break-words rounded-md bg-muted/50 px-2 py-1 font-mono text-xs text-muted-foreground">
+              {failingError.message}
+            </p>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -352,16 +426,19 @@ export function ProjectRouterConfig() {
   }
 
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+    <div className="mx-auto w-full max-w-5xl space-y-5 pb-8">
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-border/80 bg-card px-5 py-4">
+        <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">Project Router settings</h2>
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+              <Icon name="Settings" aria-hidden className="size-4.5" />
+            </span>
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">Project Router settings</h2>
             {dirty ? <Badge variant="secondary">Unsaved changes</Badge> : null}
             {!dirty && savedNotice ? <Badge variant="outline">Saved</Badge> : null}
           </div>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Grouped by concern. Every decision setting has a default and resets without touching the rest.
+          <p className="text-[13px] leading-5 text-muted-foreground">
+            Routing behavior, decision model and local repository suggestions for new threads.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -393,7 +470,7 @@ export function ProjectRouterConfig() {
       {actionError === null ? null : (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-3 text-[13px] leading-5 text-destructive"
         >
           <Icon name="AlertCircle" className="mt-0.5 size-3.5 shrink-0" />
           <span>{actionError}</span>
@@ -401,41 +478,62 @@ export function ProjectRouterConfig() {
       )}
 
       <Tabs defaultValue="general">
-        <TabsList className="h-auto flex-wrap justify-start">
-          <TabsTrigger value="general">General</TabsTrigger>
-          <TabsTrigger value="decision">Decision model</TabsTrigger>
+        <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 bg-muted/70 p-1">
+          <TabsTrigger value="general" className="h-8 rounded-md px-3.5 text-[13px]">
+            General
+          </TabsTrigger>
+          <TabsTrigger value="decision" className="h-8 rounded-md px-3.5 text-[13px]">
+            Decision model
+          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="general" className="space-y-4">
-          <Toggle
-            label="Run automatically in New thread composers"
-            description="The composer's Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project; a project you chose yourself is never overwritten, you get a Use button instead."
-            checked={draft.autoPick}
-            onCheckedChange={(checked) => update("autoPick", checked)}
-          />
-          <Toggle
-            label="Offer “Don't work in a project” as an option"
-            description="Lets the decision model pick the Personal project when no project fits the prompt."
-            checked={draft.includePersonal}
-            onCheckedChange={(checked) => update("includePersonal", checked)}
-          />
-          <Toggle
-            label="Suggest local repos that aren't projects yet"
-            description="Also considers recent git repositories on this machine that are not in bb. Their name, git remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click."
-            checked={draft.suggestLocalRepos}
-            onCheckedChange={(checked) => update("suggestLocalRepos", checked)}
-          />
+        <TabsContent value="general" className="mt-4 space-y-4">
+          <SettingsSection
+            icon="Workflow"
+            title="Routing behavior"
+            description="Control when Project Router may choose a project while you compose a new thread."
+          >
+            <Toggle
+              label="Run automatically in New thread composers"
+              description="The Project Router toggle starts on. Confident picks fill the project picker when the composer starts without a project. A project you chose yourself is never overwritten — you get a Use button instead."
+              checked={draft.autoPick}
+              onCheckedChange={(checked) => update("autoPick", checked)}
+            />
+            <Toggle
+              label="Offer “Don't work in a project” as an option"
+              description="Lets the decision model pick the Personal project when no project fits the prompt."
+              checked={draft.includePersonal}
+              onCheckedChange={(checked) => update("includePersonal", checked)}
+            />
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Columns"
+            title="Local repositories"
+            description="Use local git checkouts that are not BB projects yet as routing candidates."
+          >
+            <Toggle
+              label="Suggest local repos that aren't projects yet"
+              description="Also considers recent git repositories on this machine that are not in BB. Their name, git remote and a short README excerpt go to the decision endpoint; the file path stays local. Never creates a project without a click."
+              checked={draft.suggestLocalRepos}
+              onCheckedChange={(checked) => update("suggestLocalRepos", checked)}
+            />
+          </SettingsSection>
         </TabsContent>
 
-        <TabsContent value="decision" className="space-y-4">
+        <TabsContent value="decision" className="mt-4 space-y-4">
           <DecisionStatus />
-          <p className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-            Project Router calls an endpoint speaking TypeSafe's System One API ({`{baseUrl}/systemone`}). BB's
-            provider/model picker configures agent execution providers, not this classifier catalog, so the
-            endpoint, model and key stay explicit here. Use{" "}
-            <span className="font-medium text-foreground">Test decision model</span> to confirm the endpoint
-            answers as a decision model or get a friendly diagnosis.
-          </p>
+          <InfoCallout title="TypeSafe System One endpoint">
+            Project Router calls <code className={INLINE_CODE}>{`{baseUrl}/systemone`}</code>. This is
+            separate from BB&apos;s provider/model picker, so the endpoint, model and key stay explicit
+            here. Use <span className="font-medium text-foreground">Test decision model</span> to
+            verify the connection or get a friendly diagnosis.
+          </InfoCallout>
+          <SettingsSection
+            icon="Settings"
+            title="Decision model connection"
+            description="Endpoint and credentials used to choose a project from the prompt."
+          >
           <div className="grid gap-3 md:grid-cols-2">
             <Field
               label="Endpoint base URL"
@@ -506,6 +604,12 @@ export function ProjectRouterConfig() {
               ) : null}
             </span>
           </Field>
+          </SettingsSection>
+          <SettingsSection
+            icon="MessageSquare"
+            title="Decision rules"
+            description="Confidence threshold, request pacing and extra instructions for every routing decision."
+          >
           <div className="grid gap-3 md:grid-cols-3">
             <Field
               label="Confidence threshold"
@@ -550,15 +654,16 @@ export function ProjectRouterConfig() {
             description="Appended to the model instructions for every routing decision. Leave empty for defaults."
           >
             <Textarea
-              className="min-h-24 font-mono text-xs"
+              className="min-h-28 font-mono text-[12px] leading-5"
               value={draft.projectInstructions}
               onChange={(event) => update("projectInstructions", event.target.value)}
             />
           </Field>
-          <p className="text-[11px] text-muted-foreground">
+          <InfoCallout>
             Defaults: threshold {CONFIG_DEFAULTS.threshold}, debounce {CONFIG_DEFAULTS.debounceMs} ms,
             throttle {CONFIG_DEFAULTS.throttleMs} ms.
-          </p>
+          </InfoCallout>
+          </SettingsSection>
         </TabsContent>
       </Tabs>
 
