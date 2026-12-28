@@ -290,12 +290,12 @@ function RouterToggle() {
     config === null
       ? "Reading settings…"
       : !configured
-        ? "Add a decision model to route new threads automatically."
+        ? "Add a decision model in Settings → Project Router to route new threads automatically."
         : healthError !== null
           ? "Routing is paused until the decision model works again."
           : !enabled
-            ? "Paused for this composer. Click to turn back on."
-            : "Picks the project from your prompt. Click to pause.";
+            ? "Off for this composer. Click to turn on."
+            : "Evaluates your prompt and picks the project that fits. Click to pause.";
   const title = `Project Router — ${state.toLowerCase()}`;
   const description = summary;
   let status: string | null = null;
@@ -381,30 +381,37 @@ function RouterToggle() {
         </TooltipTrigger>
         <TooltipContent
           side="top"
-          className="p-2.5"
-          style={{ maxWidth: "min(17rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
+          sideOffset={8}
+          className="w-[22rem] max-w-[calc(100vw-2rem)] p-4 whitespace-normal break-words"
         >
-          <div className="space-y-1.5 text-xs leading-relaxed">
-            <div className="flex items-center gap-2">
-              <span
-                aria-hidden
-                className="size-1.5 shrink-0 rounded-full"
-                style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
-              />
-              <span className="font-medium text-foreground">Project Router</span>
-              <span className="ml-auto rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                {state}
-              </span>
-            </div>
-            <p className="text-muted-foreground">{summary}</p>
+          <div className="space-y-3 text-xs leading-relaxed">
+            <section className="space-y-1.5">
+              <div className="flex items-center gap-2.5">
+                <span
+                  aria-hidden
+                  className="size-2 shrink-0 rounded-full ring-2 ring-background"
+                  style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
+                />
+                <span className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">
+                  Project Router
+                </span>
+                <span className="ml-auto shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {state}
+                </span>
+              </div>
+              <p className="pl-4 text-muted-foreground">{summary}</p>
+            </section>
             {healthError === null || problem === null ? null : (
-              <div className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1.5">
+              <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2">
                 <p className="font-medium text-destructive">{problem.title}</p>
                 <p className="mt-0.5 text-muted-foreground">{problem.hint}</p>
               </div>
             )}
             {status === null ? null : (
-              <p className="border-t border-border pt-1.5 text-muted-foreground">{status}</p>
+              <div className="rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-muted-foreground">
+                <span className="mr-1 font-medium text-foreground">Now</span>
+                {status}
+              </div>
             )}
           </div>
         </TooltipContent>
